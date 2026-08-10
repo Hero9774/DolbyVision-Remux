@@ -353,6 +353,280 @@ def konvertiere_dv_p5_zu_p8(
         cleanup()
 
 
+def _ffmpeg_mit_fortschritt(befehl: list, log_q: queue.Queue, task_q: queue.Queue,
+                            log_zeilen: list, stopp_event,
+                            prog_von: int, prog_bis: int,
+                            prog_loggen: bool = False):
+    """
+    ffmpeg starten und stderr zeilenweise auswerten (Dauer + time= → Fortschritt).
+
+    Rückgabe: (returncode, letzte_stderr_zeilen). returncode ist None, wenn der
+    Lauf über stopp_event abgebrochen wurde.
+    """
+    proc = subprocess.Popen(befehl, stderr=subprocess.PIPE,
+                            stdout=subprocess.DEVNULL,
+                            text=True, encoding="utf-8", errors="replace")
+    spanne   = max(prog_bis - prog_von, 1)
+    dauer_sek = None
+    zeilen    = []
+    try:
+        for zeile in proc.stderr:
+            if stopp_event and stopp_event.is_set():
+                proc.terminate(); proc.wait()
+                return None, zeilen
+            zeile = zeile.rstrip()
+            zeilen.append(zeile)
+            if "Duration:" in zeile and dauer_sek is None:
+                try:
+                    teil = zeile.split("Duration:")[1].split(",")[0].strip()
+                    h, m, sek = teil.split(":")
+                    dauer_sek = int(h) * 3600 + int(m) * 60 + float(sek)
+                except Exception:
+                    pass
+            if zeile.startswith("frame=") and "time=" in zeile:
+                try:
+                    zeit_str = zeile.split("time=")[1].split()[0]
+                    h, m, sek = zeit_str.split(":")
+                    vergangen = int(h) * 3600 + int(m) * 60 + float(sek)
+                    if dauer_sek and dauer_sek > 0:
+                        anteil = min(vergangen / dauer_sek, 1.0)
+                        task_q.put({"sub_prog": prog_von + int(anteil * spanne)})
+                except Exception:
+                    pass
+                if prog_loggen:
+                    log_q.put(("PROG", f"     {zeile}"))
+        proc.wait()
+        return proc.returncode, zeilen
+    finally:
+        if proc.poll() is None:
+            proc.terminate(); proc.wait()
+
+
+def konvertiere_dv_p7_zu_p8(
+        ffmpeg: Path, dovi_tool: Path, ffprobe: Path,
+        mkv_pfad: Path, mp4_pfad: Path,
+        log_q: queue.Queue, task_q: queue.Queue,
+        simulation: bool, log_zeilen: list,
+        stopp_event=None, dts_zu_eac3: bool = False) -> bool:
+    """
+    DV Profil 7 (Dual-Layer) → Profil 8.1, ohne Re-Encoding.
+
+    WARUM das hier funktioniert, bei Profil 5 aber nicht (siehe die Warnung an
+    konvertiere_dv_p5_zu_p8): dovi_tool fasst ausschließlich die RPU an. Bei
+    Profil 5 liegt der Basislayer in IPT-PQ-C2, ein Profil-8.1-Record wäre also
+    eine Lüge über die Pixel. Bei Profil 7 ist der Basislayer per Definition
+    schon BT.2020/PQ – echtes HDR10. Nach dem Wegwerfen des Enhancement-Layers
+    beschreibt ein 8.1-Record die Datei korrekt.
+
+    Der Enhancement-Layer steckt als UNSPEC63-NAL zwischen den Base-Layer-Frames,
+    die RPU als UNSPEC62. MP4-Player können mit dem EL nichts anfangen; bliebe er
+    drin, wäre er nur Ballast. "dovi_tool -m 2 convert --discard" wirft ihn weg
+    und schreibt die RPU als Single-Layer 8.1.
+
+      Schritt 1: HEVC-Stream extrahieren (BL + EL + RPU, ffmpeg -c:v copy)
+      Schritt 2: dovi_tool -m 2 convert --discard  (+ CMv4.0-Metadaten)
+      Schritt 3: MP4 zusammensetzen – 'hvc1', kein faststart
+      Schritt 4: dvvC-Box injizieren, falls ffmpeg sie nicht selbst geschrieben hat
+      Schritt 5: faststart – moov vor mdat, major_brand mp42
+
+    Schritt 3 setzt bewusst 'hvc1' (nicht 'dvh1'): 8.1 ist cross-kompatibel und
+    gehört laut Dolby-ISOBMFF-Spec in einen hvc1-Entry, wo die Box dvvC heißt.
+    _dv_box_typ() leitet das aus Entry-Typ + Profil ab.
+    """
+    if simulation:
+        text = t("p7p8.sim", mkv=mkv_pfad.name, mp4=mp4_pfad.name)
+        log_q.put(("SIM", text))
+        log_zeilen.append(_bereinige_log(text))
+        for p in range(0, 101, 5):
+            task_q.put({"sub_prog": p})
+            time.sleep(0.04)
+        return True
+
+    def melde(typ, schluessel, **kw):
+        text = t(schluessel, **kw)
+        log_q.put((typ, text))
+        log_zeilen.append(_bereinige_log(text))
+        return text
+
+    tmp_dir        = Path(tempfile.gettempdir())
+    tmp_hevc       = tmp_dir / f"_dv_remux_{mp4_pfad.stem}_p7.hevc"
+    tmp_hevc_p8    = tmp_dir / f"_dv_remux_{mp4_pfad.stem}_p7_p8.hevc"
+    tmp_editor_cfg = tmp_dir / f"_dv_remux_{mp4_pfad.stem}_p7_editor.json"
+
+    def cleanup():
+        for tmp in (tmp_hevc, tmp_hevc_p8, tmp_editor_cfg):
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    def abbruch():
+        melde("WARN", "p7p8.abgebrochen")
+        cleanup()
+        mp4_pfad.unlink(missing_ok=True)
+        return False
+
+    try:
+        # ── Schritt 1: HEVC extrahieren (enthält noch BL + EL + RPU) ───────
+        task_q.put({"schritt": t("p7p8.taskstep1"), "sub_prog": 0})
+        melde("INFO", "p7p8.step1_start")
+        code, _ = _ffmpeg_mit_fortschritt(
+            [str(ffmpeg), "-i", str(mkv_pfad),
+             "-c:v", "copy", "-an", "-sn", "-y", str(tmp_hevc)],
+            log_q, task_q, log_zeilen, stopp_event, 0, 33)
+        if code is None:
+            return abbruch()
+        if code != 0 or not tmp_hevc.exists() or tmp_hevc.stat().st_size == 0:
+            melde("ERR", "p7p8.step1_failed")
+            cleanup()
+            return False
+        task_q.put({"sub_prog": 33})
+        melde("OK", "p7p8.step1_ok",
+              groesse=round(tmp_hevc.stat().st_size / 1024 / 1024))
+
+        # ── Schritt 2: RPU nach 8.1, Enhancement-Layer verwerfen ───────────
+        task_q.put({"schritt": t("p7p8.taskstep2"), "sub_prog": 33})
+        melde("INFO", "p7p8.step2_start")
+
+        # CMv4.0-Editor-Config (dovi_tool ≥ 2.3.3); ältere Versionen ignorieren
+        # unbekannte JSON-Keys nicht immer – deshalb der Fallback unten.
+        basis = [str(dovi_tool)]
+        rest  = ["-m", "2", "convert", "--discard",
+                 str(tmp_hevc), "-o", str(tmp_hevc_p8)]
+        cmv4_aktiv = False
+        try:
+            tmp_editor_cfg.write_text('{"add_cmv4_default_metadata": true}',
+                                      encoding="utf-8")
+            befehl2 = basis + ["--edit-config", str(tmp_editor_cfg)] + rest
+            cmv4_aktiv = True
+        except Exception:
+            befehl2 = basis + rest
+
+        erg2 = subprocess.run(befehl2, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=3600)
+        if erg2.returncode != 0 and cmv4_aktiv:
+            melde("WARN", "p7p8.cmv4_fallback")
+            befehl2 = basis + rest
+            erg2 = subprocess.run(befehl2, capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", timeout=3600)
+            cmv4_aktiv = False
+
+        if erg2.returncode != 0:
+            fehler = (erg2.stderr or erg2.stdout or "").strip()[-300:]
+            melde("ERR", "p7p8.dovi_tool_error",
+                  code=erg2.returncode, fehler=fehler)
+            cleanup()
+            return False
+        if not tmp_hevc_p8.exists() or tmp_hevc_p8.stat().st_size == 0:
+            melde("ERR", "p7p8.step2_leer")
+            cleanup()
+            return False
+
+        gespart = (tmp_hevc.stat().st_size - tmp_hevc_p8.stat().st_size) / 1024 / 1024
+        task_q.put({"sub_prog": 50})
+        melde("OK", "p7p8.step2_ok",
+              cmv4=t("p7p8.cmv4_suffix") if cmv4_aktiv else "",
+              gespart=round(max(gespart, 0)))
+
+        if stopp_event and stopp_event.is_set():
+            return abbruch()
+
+        # DV-Level für die dvvC-Box aus der Quellgeometrie bestimmen
+        geometrie = ermittle_video_geometrie(ffprobe, mkv_pfad) or {}
+        dv_level = _berechne_dv_level(geometrie.get("breite") or 3840,
+                                      geometrie.get("hoehe") or 2160,
+                                      geometrie.get("fps") or 24.0)
+
+        # ── Schritt 3: MP4 bauen (Video aus P8-HEVC, Ton aus der MKV) ──────
+        task_q.put({"schritt": t("p7p8.taskstep3"), "sub_prog": 50})
+        melde("INFO", "p7p8.step3_start", mp4=mp4_pfad.name)
+
+        alle_audio = ermittle_audio_streams(ffprobe, mkv_pfad)
+        kompatibel = [s for s in alle_audio if s["codec"] != "truehd"]
+        if kompatibel:
+            gemappt = kompatibel
+            if len(kompatibel) < len(alle_audio):
+                melde("WARN", "p5p8.truehd_excluded",
+                      anzahl=len(alle_audio) - len(kompatibel))
+        else:
+            gemappt = alle_audio
+            if alle_audio:
+                melde("WARN", "p5p8.truehd_only")
+
+        audio_maps = []
+        for s in gemappt:
+            audio_maps += ["-map", f"1:{s['index']}"]
+
+        audio_codec_args = []
+        if dts_zu_eac3:
+            audio_codec_args, anzahl_dts = dts_audio_argumente(gemappt)
+            if anzahl_dts:
+                melde("INFO", "remux.dts_zu_eac3",
+                      anzahl=anzahl_dts, bitrate=EAC3_BITRATE)
+
+        anamorph, anamorph_status = anamorph_argumente(geometrie)
+        if anamorph_status:
+            sar_z, sar_n = geometrie["sar"]
+            melde("INFO" if anamorph_status == "fix" else "WARN",
+                  {"fix": "remux.anamorph_fix",
+                   "zu_stark": "remux.anamorph_zu_stark"}[anamorph_status],
+                  sar=f"{sar_z}:{sar_n}",
+                  breite=geometrie["breite"], hoehe=geometrie["hoehe"])
+
+        # Kein +faststart: moov muss am Dateiende liegen, sonst kann Schritt 4
+        # die Box nicht injizieren (siehe injiziere_dvcc_box).
+        befehl3 = ([str(ffmpeg), "-i", str(tmp_hevc_p8), "-i", str(mkv_pfad),
+                    "-map", "0:v:0"] + audio_maps
+                   + ["-c", "copy", "-strict", "unofficial", "-tag:v", "hvc1"]
+                   + audio_codec_args + anamorph + ["-y", str(mp4_pfad)])
+        code, stderr3 = _ffmpeg_mit_fortschritt(
+            befehl3, log_q, task_q, log_zeilen, stopp_event, 50, 93,
+            prog_loggen=True)
+        if code is None:
+            return abbruch()
+        if code != 0:
+            for z in stderr3[-15:]:
+                if z.strip():
+                    log_q.put(("ERR", f"     {z}"))
+                    log_zeilen.append(f"     {z}")
+            melde("ERR", "p7p8.step3_failed")
+            cleanup()
+            mp4_pfad.unlink(missing_ok=True)
+            return False
+
+        # ── Schritt 4: dvvC-Box ────────────────────────────────────────────
+        task_q.put({"schritt": t("p7p8.taskstep4"), "sub_prog": 93})
+        melde("INFO", "p7p8.step4_start", level=dv_level)
+        if _dvcc_vorhanden(mp4_pfad):
+            melde("OK", "p7p8.step4_bereits")
+        elif injiziere_dvcc_box(mp4_pfad, dv_profil=8,
+                                dv_level=dv_level, compat_id=1):
+            melde("OK", "p7p8.step4_ok")
+        else:
+            melde("ERR", "p7p8.step4_failed")
+            cleanup()
+            mp4_pfad.unlink(missing_ok=True)
+            return False
+
+        # ── Schritt 5: faststart ───────────────────────────────────────────
+        task_q.put({"schritt": t("p7p8.taskstep5"), "sub_prog": 96})
+        melde("INFO", "p7p8.step5_start")
+        if mache_faststart_und_ftyp(mp4_pfad):
+            task_q.put({"sub_prog": 100})
+            melde("OK", "p7p8.step5_ok")
+        else:
+            # Nicht fatal: die DV-Signalisierung steht bereits.
+            melde("WARN", "p7p8.step5_warn")
+        return True
+
+    except Exception as e:
+        melde("ERR", "p7p8.exception", fehler=e)
+        mp4_pfad.unlink(missing_ok=True)
+        return False
+    finally:
+        cleanup()
+
+
 def extrahiere_untertitel(ffmpeg: Path, mkv_pfad: Path, streams: list,
                            log_q: queue.Queue, task_q: queue.Queue,
                            simulation: bool, log_zeilen: list,

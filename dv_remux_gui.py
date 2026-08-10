@@ -1,8 +1,25 @@
 """
-dv_remux_gui.py  v5.9.1
-=======================
+dv_remux_gui.py  v5.10.0
+========================
 GUI tool: Dolby Vision MKV → MP4 remux + SRT subtitle extraction
 For Jellyfin / LG TV
+
+New in v5.10.0:
+  • Dolby Vision Profile 7 (dual-layer, the usual shape of a UHD Blu-ray rip)
+    is now detected and converted to Profile 8.1 with dovi_tool
+    (-m 2 convert --discard). Profile 7 interleaves an enhancement layer into
+    the base layer as UNSPEC63 NAL units, with the RPU as UNSPEC62; MP4
+    players can use neither, so before this the enhancement layer was carried
+    into the MP4 as dead weight.
+    Unlike Profile 5 this conversion is honest: a Profile 7 base layer already
+    is BT.2020/PQ, so a Profile 8.1 record describes the file correctly. The
+    result is muxed as hvc1 with a dvvC box, which is what the Dolby ISOBMFF
+    spec asks for on a cross-compatible profile.
+    Without dovi_tool the file is remuxed unchanged and the log says so.
+  • tools/dv_profil_scan.py: standalone script that walks a library and
+    reports which DV profiles actually occur in it, listing Profile 7 files.
+  • ermittle_video_geometrie() also returns the frame rate now; the DV level
+    of the injected box was previously guessed as 24 fps.
 
 New in v5.9.1 (bug fix release, no new features):
   • Fixed three ways files could be destroyed:

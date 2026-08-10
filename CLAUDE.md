@@ -13,7 +13,7 @@ python dv_remux_gui.py
 ## Zweck
 
 `dv_remux_gui.py` ist nur der Einstiegspunkt; die Logik liegt im Paket `dv_remux/`.
-Die Version steht an **einer** Stelle: `konstanten.py` → `VERSION` (aktuell **5.9.2**).
+Die Version steht an **einer** Stelle: `konstanten.py` → `VERSION` (aktuell **5.10.0**).
 
 Drei Betriebsmodi (Toggle-Buttons in der GUI, Config-Key `"modus"`):
 - **`"filme"`** – ein MKV pro Unterordner, steuert `verarbeite_sammlung()`
@@ -114,6 +114,38 @@ Hauptfensters (`remuxed`/`fehler`) und die des Konverters
   `ffbin` – keine eigenen Pfad-Config-Keys anlegen
 - Eigene Config-Keys nur mit Präfix `konv_`; `App._config_dict()` baut auf
   `self.cfg` auf, damit die Keys des jeweils anderen Fensters erhalten bleiben
+
+## Dolby-Vision-Profile: was womit passiert
+
+Die Fallunterscheidung steht in allen drei Workern direkt nach `ermittle_dv_profil()`
+(`ist_p5` / `ist_p7`). Sie sieht ähnlich aus, hat aber **zwei völlig verschiedene
+Begründungen** – wer hier etwas ändert, sollte beide kennen:
+
+| Quelle | Basislayer | Behandlung | Sample-Entry + Box |
+|---|---|---|---|
+| Profil 5 | IPT-PQ-C2, **kein** HDR10 | **keine** Konvertierung, nativ durchgereicht | `dvh1` + `dvcC`, compat_id 0 |
+| Profil 7 | BT.2020/PQ, echtes HDR10 | `dovi_tool -m 2 convert --discard` → 8.1 | `hvc1` + `dvvC`, compat_id 1 |
+| Profil 8 / 10 | – | nichts | Standardpfad |
+
+**Warum Profil 7 konvertiert werden darf und Profil 5 nicht:** dovi_tool fasst
+ausschließlich die RPU an, nie ein Pixel. Bei Profil 5 bliebe der Basislayer damit
+IPT-PQ-C2, und ein 8.1-Record würde einen HDR10-Basislayer behaupten, den es nicht
+gibt – am LG G4 und in Jellyfin führte genau das zu „Datei kann nicht erkannt
+werden" (siehe die Warnung an `konvertiere_dv_p5_zu_p8`, die deshalb tot ist und
+nicht reaktiviert werden darf). Bei Profil 7 ist der Basislayer schon HDR10; nach
+dem Verwerfen des Enhancement-Layers stimmt der 8.1-Record.
+
+`konvertiere_dv_p7_zu_p8()` (pipeline.py) baut die MP4 **selbst** zusammen und setzt
+die Box – im Profil-7-Zweig also weder `remux_zu_mp4()` noch `nachbearbeite_dv_mp4()`
+zusätzlich aufrufen. Fehlt dovi_tool, bleibt `ist_p7` False und es läuft der normale
+Remux; die Signalisierung ist dann möglicherweise nicht korrekt, das ist im Log
+vermerkt und bislang **nicht an echter Hardware geprüft**.
+
+Ab FFmpeg 9.0 gibt es für den EL-Auswurf alternativ den Bitstream-Filter
+`dovi_split=mode=bl_rpu`. Der ersetzt aber nur Schritt 1+2a, nicht die
+RPU-Konvertierung – dovi_tool bleibt nötig.
+
+`tools/dv_profil_scan.py` listet auf, welche Profile in einer Bibliothek vorkommen.
 
 ## Verarbeitungs-Pipeline
 

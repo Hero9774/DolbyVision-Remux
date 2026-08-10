@@ -437,6 +437,15 @@ When errors occur, it is always worth checking the log under `logs/`.
 
 ## Changelog
 
+### v5.10.0
+
+- **Dolby Vision Profile 7 is now converted to Profile 8.1.** Dual-layer sources — the usual shape of a UHD Blu-ray rip — interleave an enhancement layer into the base layer as UNSPEC63 NAL units, with the RPU as UNSPEC62. MP4 players can use neither, so until now that layer was carried into the MP4 as dead weight. `dovi_tool -m 2 convert --discard` drops it and rewrites the RPU as single-layer 8.1.
+  Unlike Profile 5, this conversion is honest rather than a relabel: a Profile 7 base layer already *is* BT.2020/PQ, so a Profile 8.1 record describes the file correctly. The result is muxed as `hvc1` carrying a `dvvC` box, which is what the Dolby ISOBMFF specification asks for on a cross-compatible profile.
+  Without `dovi_tool` in `tools/`, the file is remuxed unchanged and the log states what was skipped and why.
+- **`tools/dv_profil_scan.py`** — standalone read-only script that walks a library and reports which Dolby Vision profiles actually occur, listing every Profile 7 file it finds. Optional CSV export.
+- `ermittle_video_geometrie()` now also returns the frame rate. The DV level written into the configuration box was previously computed against an assumed 24 fps, which is wrong for 4K/50p and 4K/60p.
+
+
 ### v5.9.2
 
 **Removed: the P5 → P8.1 conversion, because it could not work**
