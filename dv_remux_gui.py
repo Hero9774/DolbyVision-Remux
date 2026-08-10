@@ -1,8 +1,22 @@
 """
-dv_remux_gui.py  v5.10.0
+dv_remux_gui.py  v5.11.0
 ========================
 GUI tool: Dolby Vision MKV → MP4 remux + SRT subtitle extraction
 For Jellyfin / LG TV
+
+New in v5.11.0:
+  • The Movies mode now also picks up MKV files lying directly in the root
+    folder, not just one-movie-per-subfolder layouts. A flat library
+    (F:/Movies/Film A.mkv, Film B.mkv, ...) previously produced exactly one
+    hit — the mode iterated subfolders, and the only subfolder present was
+    the backup folder, so that got processed instead of the 40 movies next
+    to it. For flat entries the NFO is looked for as <movie>.nfo beside the
+    MKV; a shared movie.nfo in the root would belong to the wrong film.
+  • The backup folder ("old MKV", or the configured global backup path) is
+    skipped when scanning, in Movies and Series mode alike. Otherwise
+    already-backed-up originals get picked up again on the next run and the
+    result lands inside the backup. Selecting that folder as the root still
+    works — only subfolders of the scanned root are skipped.
 
 New in v5.10.0:
   • Dolby Vision Profile 7 (dual-layer, the usual shape of a UHD Blu-ray rip)

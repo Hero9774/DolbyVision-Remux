@@ -6,12 +6,16 @@ from pathlib import Path
 # Dieses Modul liegt in dv_remux/ – der Projekt-Root ist eine Ebene höher.
 PROJEKT_ROOT = Path(__file__).resolve().parent.parent
 
-VERSION      = "5.10.0"
+VERSION      = "5.11.0"
 CONFIG_ORDNER = PROJEKT_ROOT / "config"
 CONFIG_DATEI  = CONFIG_ORDNER / "dv_remux_config.json"
 LOG_ORDNER    = PROJEKT_ROOT / "logs"
 LANG_ORDNER   = PROJEKT_ROOT / "lang"
 TEXT_CODECS   = {"subrip", "ass", "ssa", "webvtt", "mov_text", "text", "srt"}
+# Unterordner, in den die Original-MKV gesichert wird, wenn kein globaler
+# Sicherungspfad gesetzt ist. Wird beim Scannen ausgelassen, damit bereits
+# gesicherte Originale nicht erneut verarbeitet werden.
+SICHERUNGS_ORDNER_NAME = "old MKV"
 # Seit v5.9.2 vom Remux-Pfad nicht mehr benutzt (Profil 5 wird nativ belassen,
 # siehe konvertiere_dv_p5_zu_p8). Bleibt für die Statusanzeige in der GUI.
 # Auf Windows heißt das Tool dovi_tool.exe, sonst dovi_tool.

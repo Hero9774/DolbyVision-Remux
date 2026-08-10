@@ -13,10 +13,13 @@ python dv_remux_gui.py
 ## Zweck
 
 `dv_remux_gui.py` ist nur der Einstiegspunkt; die Logik liegt im Paket `dv_remux/`.
-Die Version steht an **einer** Stelle: `konstanten.py` → `VERSION` (aktuell **5.10.0**).
+Die Version steht an **einer** Stelle: `konstanten.py` → `VERSION` (aktuell **5.11.0**).
 
 Drei Betriebsmodi (Toggle-Buttons in der GUI, Config-Key `"modus"`):
-- **`"filme"`** – ein MKV pro Unterordner, steuert `verarbeite_sammlung()`
+- **`"filme"`** – steuert `verarbeite_sammlung()`. `_sammle_filme()` akzeptiert
+  **beide** Ablagearten: ein Unterordner je Film (`Root/Film/Film.mkv`) *und*
+  lose MKVs direkt im Root (`Root/Film.mkv`). Bei loser Ablage ist der Root
+  zugleich der Filmordner und die NFO heißt `<Film>.nfo`, nicht `movie.nfo`
 - **`"serien"`** – Show/Staffel/Episode-Struktur, steuert `verarbeite_serien()`; überspringt Trickplay-Ordner (`trickplay` im Pfad). Ein Ordner zählt auch dann als Staffel, wenn er selbst MKVs enthält
 - **`"ordner"`** – genau ein Film-Ordner, steuert `verarbeite_einzelordner()`
 
@@ -114,6 +117,15 @@ Hauptfensters (`remuxed`/`fehler`) und die des Konverters
   `ffbin` – keine eigenen Pfad-Config-Keys anlegen
 - Eigene Config-Keys nur mit Präfix `konv_`; `App._config_dict()` baut auf
   `self.cfg` auf, damit die Keys des jeweils anderen Fensters erhalten bleiben
+
+## Sicherungsordner wird nie mitgescannt
+
+`_ist_sicherungsordner()` (worker.py) hält den Backup-Ordner aus dem Scan heraus –
+den Standardnamen `SICHERUNGS_ORDNER_NAME` (`"old MKV"`) und, falls gesetzt, den
+konfigurierten globalen Sicherungspfad. Ohne das sammelt der nächste Lauf bereits
+gesicherte Originale wieder ein und legt das Ergebnis mitten ins Backup.
+Geprüft werden nur **Unterordner** des gescannten Roots – wer den Sicherungsordner
+absichtlich verarbeiten will, wählt ihn direkt als Root.
 
 ## Dolby-Vision-Profile: was womit passiert
 

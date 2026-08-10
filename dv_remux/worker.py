@@ -5,7 +5,8 @@ import shutil
 from datetime import datetime
 from pathlib import Path
 
-from dv_remux.konstanten import VERSION, DOVI_TOOL, TEXT_CODECS
+from dv_remux.konstanten import (VERSION, DOVI_TOOL, TEXT_CODECS,
+                                 SICHERUNGS_ORDNER_NAME)
 from dv_remux.sprache import t, _bereinige_log
 from dv_remux.mkv_analyse import (
     finde_mkv, lese_hdrtype_aus_nfo, ermittle_hdrtype_aus_mkv,
@@ -20,6 +21,48 @@ from dv_remux.pipeline import (
     konvertiere_dv_p7_zu_p8, remux_zu_mp4, extrahiere_untertitel,
     aktualisiere_nfo, rollback_session, schreibe_log_datei,
 )
+
+
+def _ist_sicherungsordner(ordner: Path, old_mkv_global_pfad: Path = None) -> bool:
+    """
+    True, wenn dieser Unterordner der Sicherungsordner für Original-MKVs ist.
+
+    Sonst würden bereits gesicherte Originale beim nächsten Lauf wieder
+    eingesammelt und das Ergebnis landete mitten im Backup. Geprüft wird der
+    Standardname und – falls gesetzt – der konfigurierte globale Sicherungspfad.
+    Der gescannte Root selbst ist nie betroffen; wer den Sicherungsordner
+    absichtlich verarbeiten will, wählt ihn einfach direkt als Root.
+    """
+    if ordner.name == SICHERUNGS_ORDNER_NAME:
+        return True
+    if old_mkv_global_pfad:
+        try:
+            return ordner.resolve() == Path(old_mkv_global_pfad).resolve()
+        except OSError:
+            pass
+    return False
+
+
+def _sammle_filme(root: Path, old_mkv_global_pfad: Path = None) -> list:
+    """
+    Filme im Filme-Modus einsammeln. Zwei Ablagearten, beide erlaubt:
+
+      Root/Film A (2023)/Film A.mkv   – ein Unterordner je Film (tinyMediaManager)
+      Root/Film A (2023).mkv          – alle Filme flach im Root
+
+    Rückgabe: Liste aus (anzeige, mkv_pfad oder None, ordner). mkv_pfad ist
+    None, wenn ein Unterordner gar keine MKV enthält – der Aufrufer meldet das
+    als übersprungen.
+    """
+    eintraege = []
+    for unterordner in sorted(p for p in root.iterdir() if p.is_dir()):
+        if _ist_sicherungsordner(unterordner, old_mkv_global_pfad):
+            continue
+        eintraege.append((unterordner.name, finde_mkv(unterordner), unterordner))
+    # Lose MKVs direkt im Root: hier ist der Root zugleich der Filmordner.
+    for mkv in sorted(root.glob("*.mkv")):
+        eintraege.append((mkv.stem, mkv, root))
+    return eintraege
 
 
 def _zusammenfassung(log, stats: dict, simulation: bool, suffix: str) -> None:
@@ -122,7 +165,9 @@ def _verarbeite_serien_impl(
     # Trickplay-Ordner auf allen Ebenen ignorieren
     # (Jellyfin: "trickplay" oder ".trickplay" als Ordnername)
     def ist_kein_trickplay(p: Path) -> bool:
-        return p.is_dir() and "trickplay" not in p.name.lower()
+        return (p.is_dir()
+                and "trickplay" not in p.name.lower()
+                and not _ist_sicherungsordner(p, old_mkv_global_pfad))
 
     # Wenn root selbst MKV-Dateien enthält → Einzelserie direkt im Root-Ordner.
     # Etwaige Unterordner werden dann als Staffeln behandelt (siehe unten).
@@ -415,21 +460,20 @@ def _verarbeite_sammlung_impl(
     log("HEAD", t("worker.header_root", root=root))
     log("HEAD", f"{'='*55}")
 
-    ordner_liste = sorted([p for p in root.iterdir() if p.is_dir()])
-    gesamt   = len(ordner_liste)
+    eintraege = _sammle_filme(root, old_mkv_global_pfad)
+    gesamt   = len(eintraege)
     undo_log = []
 
-    for i, ordner in enumerate(ordner_liste):
+    for i, (anzeige, mkv_pfad, ordner) in enumerate(eintraege):
         if stopp_event and stopp_event.is_set():
             log("WARN", t("worker.user_abort"))
             break
 
         fort_q.put(int(i / gesamt * 100) if gesamt else 0)
-        task_q.put({"film": ordner.name, "schritt": t("worker.step_finding_mkv"), "sub_prog": None})
-        log("FOLDER", t("worker.folder_movie", name=ordner.name))
+        task_q.put({"film": anzeige, "schritt": t("worker.step_finding_mkv"), "sub_prog": None})
+        log("FOLDER", t("worker.folder_movie", name=anzeige))
 
-        # 1. MKV-Datei suchen
-        mkv_pfad = finde_mkv(ordner)
+        # 1. Unterordner ohne MKV überspringen (bei losen Root-MKVs nie der Fall)
         if mkv_pfad is None:
             log("SKIP", t("worker.sammlung.no_mkv"))
             stats["uebersprungen"] += 1
@@ -438,7 +482,11 @@ def _verarbeite_sammlung_impl(
 
         # 2. HDR-Typ ermitteln (im Sim-Modus aus NFO, sonst direkt aus MKV)
         task_q.put({"schritt": t("worker.step_hdr_detect"), "sub_prog": None})
-        nfo_pfad_sim = ordner / "movie.nfo"
+        # Ordnerablage: movie.nfo im Filmordner. Flache Ablage: <Film>.nfo
+        # neben der MKV – eine gemeinsame movie.nfo im Root wäre die des
+        # falschen Films.
+        nfo_pfad_sim = (ordner / "movie.nfo" if ordner != root
+                        else mkv_pfad.with_suffix(".nfo"))
         hdrtype = lese_hdrtype_aus_nfo(nfo_pfad_sim) if nfo_pfad_sim.exists() else None
         if hdrtype:
             key = "worker.hdr_type_nfo_sim" if simulation else "worker.hdr_type_nfo"
@@ -455,7 +503,7 @@ def _verarbeite_sammlung_impl(
             continue
 
         stats["gefunden"] += 1
-        nfo_pfad = ordner / "movie.nfo"
+        nfo_pfad = nfo_pfad_sim
         mp4_pfad = mkv_pfad.with_suffix(".mp4")
 
         # DV-Profil prüfen. Zwei Sonderfälle, aus unterschiedlichem Grund:
