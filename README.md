@@ -111,7 +111,7 @@ All settings are saved automatically to `config/dv_remux_config.json` on exit.
 
 In the **"ffmpeg folder"** field, enter the path to the `bin/` directory of your ffmpeg installation, or select it via the folder icon.
 
-Example: `C:/Program Files/FFMPG/ffmpeg-8.1-full_build/bin`
+Example: `C:/Program Files/FFMPG/ffmpeg-9.0-full_build/bin`
 
 The GUI indicates with green checkmarks whether `ffmpeg` and `ffprobe` were found:
 
@@ -284,7 +284,7 @@ On exit, `config/dv_remux_config.json` is saved automatically (the `config/` fol
 
 ```json
 {
-  "ffbin":             "C:/Program Files/FFMPG/ffmpeg-8.1-full_build/bin",
+  "ffbin":             "C:/Program Files/FFMPG/ffmpeg-9.0-full_build/bin",
   "root":              "Y:/Shared Movies",
   "behalten":          true,
   "subs":              true,
