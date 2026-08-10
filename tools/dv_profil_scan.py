@@ -33,15 +33,44 @@ PROFIL_INFO = {
 }
 
 
-def finde_ffprobe(ffbin: str) -> Path:
-    """ffprobe im angegebenen Ordner oder im PATH suchen."""
-    name = "ffprobe.exe" if sys.platform == "win32" else "ffprobe"
+def finde_werkzeug(ffbin: str, werkzeug: str) -> Path:
+    """ffprobe/ffmpeg im angegebenen Ordner oder im PATH suchen."""
+    name = f"{werkzeug}.exe" if sys.platform == "win32" else werkzeug
     if ffbin:
         pfad = Path(ffbin) / name
         if pfad.is_file():
             return pfad
         sys.exit(f"ffprobe nicht gefunden: {pfad}")
     return Path(name)
+
+
+def dv_per_nal(ffmpeg: Path, datei: Path, sekunden: int = 2):
+    """
+    DV am Elementarstrom erkennen, unabhängig von der ffprobe-Version.
+
+    Im HEVC-Stream markiert NAL-Typ 62 (UNSPEC62) die RPU, Typ 63 (UNSPEC63)
+    den Enhancement-Layer. Beides zusammen = Profil 7 (Dual-Layer), nur die RPU
+    = Single-Layer (Profil 5 oder 8). Ältere ffprobe-Versionen melden die
+    DOVI-Side-Data gar nicht, deshalb dieser Rückfallweg.
+    """
+    try:
+        roh = subprocess.run(
+            [str(ffmpeg), "-v", "quiet", "-t", str(sekunden), "-i", str(datei),
+             "-c:v", "copy", "-an", "-sn", "-f", "hevc", "-"],
+            capture_output=True, timeout=300).stdout
+    except Exception:
+        return None
+    typen = set()
+    i = 0
+    while True:
+        i = roh.find(b"\x00\x00\x01", i)
+        if i < 0 or i + 4 > len(roh):
+            break
+        typen.add((roh[i + 3] >> 1) & 0x3F)
+        i += 3
+    if 62 not in typen:
+        return None
+    return 7 if 63 in typen else 0      # 0 = DV, Profil unbekannt
 
 
 def dv_profil(ffprobe: Path, datei: Path):
@@ -81,7 +110,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("ordner", help="Wurzelverzeichnis, das durchsucht wird")
-    ap.add_argument("--ffbin", default="", help="Ordner mit ffprobe(.exe)")
+    ap.add_argument("--ffbin", default="", help="Ordner mit ffprobe(.exe) und ffmpeg(.exe)")
+    ap.add_argument("--kein-nal-fallback", action="store_true",
+                    help="Stream-Analyse überspringen, wenn ffprobe nichts meldet")
     ap.add_argument("--csv", default="", help="Ergebnis zusätzlich als CSV ablegen")
     args = ap.parse_args()
 
@@ -89,7 +120,8 @@ def main() -> int:
     if not wurzel.is_dir():
         return print(f"Kein Verzeichnis: {wurzel}") or 1
 
-    ffprobe = finde_ffprobe(args.ffbin)
+    ffprobe = finde_werkzeug(args.ffbin, "ffprobe")
+    ffmpeg  = finde_werkzeug(args.ffbin, "ffmpeg")
     dateien = sorted(p for p in wurzel.rglob("*")
                      if p.is_file()
                      and p.suffix.lower() in ENDUNGEN
@@ -104,8 +136,16 @@ def main() -> int:
     for i, datei in enumerate(dateien, 1):
         print(f"\r  prüfe {i}/{len(dateien)} …", end="", flush=True)
         profil, compat = dv_profil(ffprobe, datei)
-        zaehler["kein DV" if profil is None else f"Profil {profil}"] += 1
-        if profil is not None:
+        if profil is None and not args.kein_nal_fallback:
+            # ffprobe hat nichts gemeldet – am Stream selbst nachsehen
+            profil = dv_per_nal(ffmpeg, datei)
+        if profil is None:
+            zaehler["kein DV"] += 1
+        elif profil == 0:
+            zaehler["DV, Profil unklar"] += 1
+            treffer.append((profil, compat, datei))
+        else:
+            zaehler[f"Profil {profil}"] += 1
             treffer.append((profil, compat, datei))
     print("\r" + " " * 40 + "\r")
 
@@ -113,7 +153,9 @@ def main() -> int:
     print("─" * 60)
     for name, anzahl in sorted(zaehler.items()):
         zusatz = ""
-        if name.startswith("Profil"):
+        if name == "DV, Profil unklar":
+            zusatz = "  – RPU im Stream gefunden, ffprobe meldet kein Profil"
+        elif name.startswith("Profil"):
             nummer = int(name.split()[1])
             zusatz = f"  – {PROFIL_INFO.get(nummer, 'unbekanntes Profil')}"
         print(f"  {name:<12} {anzahl:>5}{zusatz}")
