@@ -50,6 +50,29 @@ Weitere nuetzliche Aufrufe:
       python filme_verkleinern.py --run --testlauf # zeigt nur die Befehle an
 
 Voraussetzung: ffmpeg und ffprobe muessen installiert und im PATH sein.
+
+ERKENNTNISSE (empirisch verifiziert, Aug 2026, ffmpeg 9.0 / AMD hevc_amf):
+
+  * ffmpeg 9.0 friert beim Video-RE-ENCODE komplett ein, sobald Untertitel
+    oder Anhaenge per "-c copy" mitgemappt sind: der Encoder liefert ~7
+    Frames, dann Stillstand ohne Fehlermeldung, 0 Bytes geschrieben.
+    Betrifft hevc_amf UND libx265 (kein GPU-Problem), "-max_interleave_delta
+    0" hilft nicht. Reiner Stream-Copy (Stufe "ton" und das DV-Remux-Tool)
+    ist NICHT betroffen. Deshalb der Zwei-Pass-Ansatz in diesem Script:
+    erst Video+Ton encoden (baue_befehl laesst Subs weg), danach ein
+    Copy-Durchgang, der Subs/Anhaenge aus dem Original holt
+    (baue_sub_merge_befehl). Der Merge liest das Original einmal komplett
+    (~16x Geschwindigkeit, wenige Minuten pro Film).
+  * mov_text-Untertitel aus MP4-Quellen kann Matroska nicht per Copy
+    aufnehmen - sie werden im Merge nach SRT gewandelt (SUBS_NACH_SRT).
+  * hevc_amf reicht unter ffmpeg 9.0 die statischen HDR10-Metadaten
+    (Mastering Display, MaxCLL/MaxFALL) vollstaendig durch; zusammen mit
+    "-pix_fmt p010le" und den bt2020/smpte2084-Flags bleibt HDR10 komplett
+    erhalten. HDR10+-Dynamikdaten und Dolby-Vision-RPU ueberleben einen
+    Re-Encode dagegen NICHT - DV-Quellen werden deshalb automatisch auf
+    "ton" (reines Copy) zurueckgestuft.
+  * Erfahrungswerte RX-7000-Klasse: 2160p mit 22 Mbit/s ~90 fps (3,9x);
+    1608p-Cinemascope mit 14 Mbit/s ~185 fps (7,8x).
 """
 
 import argparse

@@ -23,6 +23,44 @@ Drei Betriebsmodi (Toggle-Buttons in der GUI, Config-Key `"modus"`):
 - **`"serien"`** – Show/Staffel/Episode-Struktur, steuert `verarbeite_serien()`; überspringt Trickplay-Ordner (`trickplay` im Pfad). Ein Ordner zählt auch dann als Staffel, wenn er selbst MKVs enthält
 - **`"ordner"`** – genau ein Film-Ordner, steuert `verarbeite_einzelordner()`
 
+## ffmpeg-9.0-Falle: Re-Encode + Untertitel-Copy friert ein
+
+**ffmpeg 9.0 bleibt beim Video-Re-Encode komplett stehen, sobald Untertitel
+oder Anhänge per `-c copy` mitgemappt sind** (empirisch verifiziert, Aug 2026):
+der Encoder liefert ~7 Frames, dann Stillstand **ohne Fehlermeldung**, 0 Bytes
+geschrieben. Betrifft `hevc_amf` **und** `libx265` – kein GPU-Problem;
+`-max_interleave_delta 0` hilft nicht. Reiner Stream-Copy (der gesamte
+Remux-Teil dieses Tools) ist **nicht** betroffen.
+
+- Workaround in `Filme verkleinern/Filme_verkleinern.py`: Zwei-Pass –
+  erst Video+Ton encoden (ohne Subs), dann ein Copy-Durchgang, der
+  Subs/Anhänge aus dem Original dazumuxt (`baue_sub_merge_befehl()`;
+  liest das Original einmal komplett mit ~16×). `mov_text` aus MP4-Quellen
+  wird dabei nach SRT gewandelt – MKV nimmt mov_text nicht per Copy an.
+- **Achtung Video-Konverter** (`dv_remux/konverter.py`): dessen
+  Fallback-Kette „HW mit Subs → HW ohne Subs → libx264/libx265" verlässt
+  sich darauf, dass der Sub-Versuch *fehlschlägt*. Unter ffmpeg 9.0 kann er
+  stattdessen **ewig hängen** (Ziel dort ist MP4/mov_text, an echten Dateien
+  bislang nicht geprüft) – bei „Konverter hängt ohne Fehler" zuerst hieran
+  denken.
+- Positivbefund am Rande: `hevc_amf` reicht unter ffmpeg 9.0 statische
+  HDR10-Metadaten (Mastering Display, MaxCLL/MaxFALL) vollständig durch –
+  HDR10 übersteht den Re-Encode komplett (verifiziert an Flight Risk 2025
+  und Borderlands 2024). HDR10+-Dynamikdaten und DV-RPU dagegen nicht.
+
+## Unterordner „Filme verkleinern"
+
+Eigenständiges Werkzeug (CLI `Filme_verkleinern.py` + GUI
+`Filme_verkleinern_GUI.py`, eigene Nutzdaten `plan.csv`/`log.txt`/
+`gui_config.json` per `.gitignore` ausgeschlossen). Drei Schritte:
+Planen (schreibt `plan.csv`) → `--run` (Ton entrümpeln/EAC3 + optional
+Re-Encode nach `Y:\_slim`) → `--zurueck --run` (fertige Dateien automatisch
+an die Originalstelle, Zuordnung über die gespiegelte Ordnerstruktur;
+Laufzeitprüfung ±2 s vor jedem Ersetzen). Die GUI ist ein
+Subprocess-Wrapper im Stil von `dv_remux/gui.py` mit Plan-Editor
+(MACHEN/AKTION direkt in der Tabelle umschalten). DV-Quellen werden nie
+neu kodiert, nur der Ton wird angefasst.
+
 ## Dolby-Vision-Box und anamorphe Quellen (Stolperfallen)
 
 - **Es gibt zwei Boxnamen für denselben Record.** Nach der Dolby-ISOBMFF-Spec
