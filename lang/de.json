@@ -298,6 +298,7 @@
   "konv.retry_ohne_subs": "  ⚠  Neuer Versuch ohne Untertitel …",
   "konv.retry_software": "  ⚠  Hardware-Encoder fehlgeschlagen – neuer Versuch mit Software-Encoder ({encoder}) …",
   "konv.ffmpeg_error": "  ❌ ffmpeg-Fehler (Code {code})",
+  "konv.haenger": "  ❌ ffmpeg hängt (keine Ausgabe seit {minuten} min) – Prozess abgebrochen",
   "konv.ffmpeg_not_found": "  ❌ ffmpeg nicht gefunden.",
   "konv.unexpected_error": "  ❌ Unerwarteter Fehler: {fehler}",
   "konv.fertig": "  ✅ {name}  ({alt} MB → {neu} MB)",

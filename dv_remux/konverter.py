@@ -23,6 +23,7 @@ import json
 import queue
 import shutil
 import subprocess
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -90,6 +91,16 @@ ENCODER_KANDIDATEN = {
     "h264": [("h264_amf", True), ("libx264", False)],
     "hevc": [("hevc_amf", True), ("libx265", False)],
 }
+
+# Hänger-Schutz: liefert ffmpeg so lange keine einzige Ausgabezeile, wird der
+# Prozess abgebrochen und die normale Fallback-Kette läuft weiter. Hintergrund:
+# ffmpeg 9.0 kann beim Re-Encode mit gemappten Untertiteln komplett einfrieren
+# (ohne Fehlermeldung, 0 Bytes geschrieben; im MP4/mov_text-Pfad des Konverters
+# nicht reproduzierbar, aber im MKV-Muxer verifiziert). Ohne den Watchdog würde
+# der Worker ewig blockieren – und nebenbei reagierte auch der Stopp-Knopf
+# nicht, weil das stderr-Lesen blockierte. 5 min sind großzügig: selbst der
+# stille faststart-Umbau am Dateiende ist deutlich schneller fertig.
+STALL_TIMEOUT_S = 300
 
 _encoder_cache: dict = {}
 
@@ -342,7 +353,11 @@ def baue_befehl(ffmpeg: Path, quelle: Path, ziel: Path, info: dict,
         if encoder["name"] == "h264_amf":
             befehl += ["-profile:v", "high", "-coder", "cabac"]
         else:
-            befehl += ["-profile:v", "main"]
+            # hevc_amf schreibt ohne Vorgabe Level 5.2 in den Header (sogar bei
+            # 1080p) – PC-Player ignorieren das, aber der LG-TV lehnt solche
+            # Dateien komplett ab ("wird nicht erkannt"). 5.1 deckt 4K/60 ab.
+            # h264_amf wählt das Level dagegen selbst korrekt (4.2 bei 1080p).
+            befehl += ["-profile:v", "main", "-level", "5.1", "-tier", "main"]
     else:
         befehl += ["-preset", "medium", "-b:v", str(bitrate),
                    "-maxrate", str(maxrate), "-bufsize", str(bitrate * 3)]
@@ -405,15 +420,46 @@ def konvertiere_datei(ffmpeg: Path, quelle: Path, ziel: Path, info: dict,
         proc = subprocess.Popen(befehl, stderr=subprocess.PIPE,
                                 stdout=subprocess.DEVNULL, text=True,
                                 encoding="utf-8", errors="replace")
+
+        # stderr in einem Hilfsthread lesen statt direkt zu iterieren: ein
+        # eingefrorenes ffmpeg liefert keine Zeilen mehr, und eine blockierende
+        # Iteration würde dann weder den Stopp-Knopf noch den Hänger-Watchdog
+        # jemals zum Zug kommen lassen.
+        zeilen_q: queue.Queue = queue.Queue()
+
+        def _stderr_leser():
+            try:
+                for z in proc.stderr:
+                    zeilen_q.put(z)
+            except Exception:
+                pass
+            zeilen_q.put(None)                 # EOF-Marke
+
+        threading.Thread(target=_stderr_leser, daemon=True).start()
+
         dauer_sek = info["dauer"] or None
         stderr_zeilen = []
-        for zeile in proc.stderr:
+        letzte_ausgabe = time.monotonic()
+        haenger = False
+        while True:
             if stopp_event and stopp_event.is_set():
-                proc.terminate()
+                proc.kill()
                 proc.wait()
                 ziel.unlink(missing_ok=True)
                 _log("WARN", t("konv.abgebrochen"))
                 return False
+            try:
+                zeile = zeilen_q.get(timeout=1.0)
+            except queue.Empty:
+                if time.monotonic() - letzte_ausgabe > STALL_TIMEOUT_S:
+                    haenger = True
+                    proc.kill()
+                    proc.wait()
+                    break
+                continue
+            if zeile is None:
+                break
+            letzte_ausgabe = time.monotonic()
             zeile = zeile.rstrip()
             stderr_zeilen.append(zeile)
             if "Duration:" in zeile and not dauer_sek:
@@ -435,7 +481,13 @@ def konvertiere_datei(ffmpeg: Path, quelle: Path, ziel: Path, info: dict,
                 log_q.put(("PROG", f"     {zeile}"))
         proc.wait()
 
-        if proc.returncode == 0:
+        if haenger:
+            ziel.unlink(missing_ok=True)
+            _log("ERR", t("konv.haenger", minuten=STALL_TIMEOUT_S // 60))
+            # kein return: unten greift dieselbe Fallback-Kette wie bei
+            # jedem anderen ffmpeg-Fehler (ohne Subs -> Software-Encoder)
+
+        if not haenger and proc.returncode == 0:
             task_q.put({"sub_prog": 100})
             return True
 

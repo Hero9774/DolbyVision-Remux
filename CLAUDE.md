@@ -13,7 +13,7 @@ python dv_remux_gui.py
 ## Zweck
 
 `dv_remux_gui.py` ist nur der Einstiegspunkt; die Logik liegt im Paket `dv_remux/`.
-Die Version steht an **einer** Stelle: `konstanten.py` → `VERSION` (aktuell **5.11.0**).
+Die Version steht an **einer** Stelle: `konstanten.py` → `VERSION` (aktuell **5.11.1**).
 
 Drei Betriebsmodi (Toggle-Buttons in der GUI, Config-Key `"modus"`):
 - **`"filme"`** – steuert `verarbeite_sammlung()`. `_sammle_filme()` akzeptiert
@@ -37,12 +37,23 @@ Remux-Teil dieses Tools) ist **nicht** betroffen.
   Subs/Anhänge aus dem Original dazumuxt (`baue_sub_merge_befehl()`;
   liest das Original einmal komplett mit ~16×). `mov_text` aus MP4-Quellen
   wird dabei nach SRT gewandelt – MKV nimmt mov_text nicht per Copy an.
-- **Achtung Video-Konverter** (`dv_remux/konverter.py`): dessen
-  Fallback-Kette „HW mit Subs → HW ohne Subs → libx264/libx265" verlässt
-  sich darauf, dass der Sub-Versuch *fehlschlägt*. Unter ffmpeg 9.0 kann er
-  stattdessen **ewig hängen** (Ziel dort ist MP4/mov_text, an echten Dateien
-  bislang nicht geprüft) – bei „Konverter hängt ohne Fehler" zuerst hieran
-  denken.
+- **Der Hänger ist MKV-Muxer-spezifisch und pro Spur unvorhersehbar:** an
+  derselben echten Datei hingen SRT-Copy-Spuren, während eine PGS-Spur
+  durchlief; synthetische ffmpeg-eigene MKVs hängen nie. Der
+  MP4/`mov_text`-Pfad des Video-Konverters (`dv_remux/konverter.py`,
+  Untertitel werden **transkodiert**, nicht kopiert) lief in allen Tests
+  sauber durch – auch mit den nachweislich hängenden Quell-Spuren. Als
+  Schutz vor künftigen stillen Hängern hat `konvertiere_datei()` seit
+  v5.11.1 trotzdem einen **Watchdog** (`STALL_TIMEOUT_S`, 5 min ohne
+  ffmpeg-Ausgabe → kill → normale Fallback-Kette); das stderr-Lesen läuft
+  dafür in einem Hilfsthread, wodurch auch der Stopp-Knopf bei stummem
+  ffmpeg wieder reagiert.
+- **`hevc_amf` schreibt ohne explizite Vorgabe Level 5.2 in den Header**
+  (sogar bei 1080p). PC-Player ignorieren das Feld, der LG G4 lehnt solche
+  Dateien komplett ab („wird nicht erkannt"). Deshalb setzen beide
+  Encode-Pfade (`konverter.py` und `Filme verkleinern`) jetzt explizit
+  `-level 5.1 -tier main` (deckt 4K/60 ab). `h264_amf` wählt sein Level
+  selbst korrekt (4.2 bei 1080p).
 - Positivbefund am Rande: `hevc_amf` reicht unter ffmpeg 9.0 statische
   HDR10-Metadaten (Mastering Display, MaxCLL/MaxFALL) vollständig durch –
   HDR10 übersteht den Re-Encode komplett (verifiziert an Flight Risk 2025

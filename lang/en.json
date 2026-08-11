@@ -298,6 +298,7 @@
   "konv.retry_ohne_subs": "  ⚠  Retrying without subtitles …",
   "konv.retry_software": "  ⚠  Hardware encoder failed – retrying with software encoder ({encoder}) …",
   "konv.ffmpeg_error": "  ❌ ffmpeg error (code {code})",
+  "konv.haenger": "  ❌ ffmpeg is stuck (no output for {minuten} min) – process killed",
   "konv.ffmpeg_not_found": "  ❌ ffmpeg not found.",
   "konv.unexpected_error": "  ❌ Unexpected error: {fehler}",
   "konv.fertig": "  ✅ {name}  ({alt} MB → {neu} MB)",

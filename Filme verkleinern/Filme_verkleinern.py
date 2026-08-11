@@ -409,6 +409,11 @@ def baue_befehl(quelle, ziel, daten, hwaccel=False):
                        "-b:v", str(ziel_bit),
                        "-maxrate", str(int(ziel_bit * 1.6)),
                        "-bufsize", str(int(ziel_bit * 2))]
+            if ENCODER == "hevc_amf":
+                # AMF schreibt sonst Level 5.2 in den Header - PC-Player
+                # ignorieren das, aber der LG-TV lehnt die Datei dann komplett
+                # ab ("Datei wird nicht erkannt"). 5.1 reicht bis 4K/60.
+                befehl += ["-level", "5.1", "-tier", "main"]
         # Farbraum weitergeben, sonst wirkt HDR-Material blass
         if daten["hdr"] in ("HDR10", "DolbyVision"):
             befehl += ["-pix_fmt", "p010le" if not ENCODER.startswith("lib")
