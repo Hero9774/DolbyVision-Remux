@@ -1,0 +1,976 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+filme_verkleinern.py
+====================
+
+Verkleinert eine Filmbibliothek in zwei Stufen:
+
+  Stufe 1 (Ton)   Ueberfluessige Tonspuren raus, verlustfreie Spuren nach EAC3.
+                  Das Bild wird nur kopiert -> KEIN Qualitaetsverlust, schnell.
+
+  Stufe 2 (Video) Video wird neu kodiert (Standard: hevc_amf auf der AMD-Karte).
+                  Grosser Gewinn, aber es kostet Qualitaet und Zeit.
+
+DAS SKRIPT AENDERT NIE ETWAS VON SELBST.
+Es arbeitet immer in zwei Schritten:
+
+  Schritt 1 - PLANEN (Simulation, aendert nichts):
+
+      python filme_verkleinern.py
+
+  Das schreibt eine Datei "plan.csv". Die kannst du in Excel oder LibreOffice
+  oeffnen. In der Spalte MACHEN steht "ja" oder "nein" - das aenderst du
+  einfach fuer jeden Film so, wie du es willst. In der Spalte AKTION steht
+  "ton" oder "ton+video" - auch die darfst du aendern.
+
+  Schritt 2 - AUSFUEHREN (jetzt wird wirklich gearbeitet):
+
+      python filme_verkleinern.py --run
+
+  Es werden ausschliesslich die Zeilen bearbeitet, bei denen MACHEN auf "ja"
+  steht. Alles Weitere landet im Protokoll "log.txt".
+
+  Schritt 3 - ZURUECKSCHIEBEN (wenn du die neuen Dateien geprueft hast):
+
+      python filme_verkleinern.py --zurueck          # zeigt nur, was passieren wuerde
+      python filme_verkleinern.py --zurueck --run    # verschiebt wirklich
+
+  Jede fertige Datei aus dem Zielordner wandert automatisch an die Stelle
+  des Originals im Quellordner - die Zuordnung ergibt sich aus der
+  Ordnerstruktur, du musst nichts suchen. Das Original wird dabei
+  geloescht. Wer es lieber behalten will:
+
+      python filme_verkleinern.py --zurueck --run --sicherung "Y:/_originale"
+
+Weitere nuetzliche Aufrufe:
+
+      python filme_verkleinern.py --stufe 1        # nur Ton planen
+      python filme_verkleinern.py --run --limit 3  # nur die ersten 3 machen
+      python filme_verkleinern.py --run --testlauf # zeigt nur die Befehle an
+
+Voraussetzung: ffmpeg und ffprobe muessen installiert und im PATH sein.
+
+ERKENNTNISSE (empirisch verifiziert, Aug 2026, ffmpeg 9.0 / AMD hevc_amf):
+
+  * ffmpeg 9.0 friert beim Video-RE-ENCODE komplett ein, sobald Untertitel
+    oder Anhaenge per "-c copy" mitgemappt sind: der Encoder liefert ~7
+    Frames, dann Stillstand ohne Fehlermeldung, 0 Bytes geschrieben.
+    Betrifft hevc_amf UND libx265 (kein GPU-Problem), "-max_interleave_delta
+    0" hilft nicht. Reiner Stream-Copy (Stufe "ton" und das DV-Remux-Tool)
+    ist NICHT betroffen. Deshalb der Zwei-Pass-Ansatz in diesem Script:
+    erst Video+Ton encoden (baue_befehl laesst Subs weg), danach ein
+    Copy-Durchgang, der Subs/Anhaenge aus dem Original holt
+    (baue_sub_merge_befehl). Der Merge liest das Original einmal komplett
+    (~16x Geschwindigkeit, wenige Minuten pro Film).
+  * mov_text-Untertitel aus MP4-Quellen kann Matroska nicht per Copy
+    aufnehmen - sie werden im Merge nach SRT gewandelt (SUBS_NACH_SRT).
+  * hevc_amf reicht unter ffmpeg 9.0 die statischen HDR10-Metadaten
+    (Mastering Display, MaxCLL/MaxFALL) vollstaendig durch; zusammen mit
+    "-pix_fmt p010le" und den bt2020/smpte2084-Flags bleibt HDR10 komplett
+    erhalten. HDR10+-Dynamikdaten und Dolby-Vision-RPU ueberleben einen
+    Re-Encode dagegen NICHT - DV-Quellen werden deshalb automatisch auf
+    "ton" (reines Copy) zurueckgestuft.
+  * Erfahrungswerte RX-7000-Klasse: 2160p mit 22 Mbit/s ~90 fps (3,9x);
+    1608p-Cinemascope mit 14 Mbit/s ~185 fps (7,8x).
+"""
+
+import argparse
+import csv
+import json
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+# ===========================================================================
+# EINSTELLUNGEN - hier darfst du gefahrlos aendern
+# ===========================================================================
+
+# Wo liegen die Filme?
+QUELLE = r"Y:\Shared Movies"
+
+# Wohin sollen die verkleinerten Dateien? (muss ein ANDERER Ordner sein!)
+ZIEL = r"Y:\_slim"
+
+# Welche Sprachen behalten? Reihenfolge = Reihenfolge im Ergebnis.
+SPRACHEN = ["de", "en"]
+
+# Welcher Video-Encoder fuer Stufe 2?
+#   "hevc_amf"  -> deine AMD-Karte, schnell, laeuft auf allen Geraeten
+#   "av1_amf"   -> deine AMD-Karte, kleinere Dateien, aber nicht ueberall abspielbar
+#   "libx265"   -> Prozessor, beste Qualitaet, aber sehr langsam
+ENCODER = "hevc_amf"
+
+# Ziel-Bitrate fuer Video, je nach Bildhoehe (in Bit pro Sekunde).
+# Kleiner = kleinere Datei, aber schlechteres Bild.
+ZIEL_BITRATE = {
+    2000: 22_000_000,   # 4K / 2160p
+    1400: 14_000_000,   # 1440p
+     900:  9_000_000,   # 1080p
+     600:  5_000_000,   # 720p
+       0:  3_000_000,   # alles darunter
+}
+
+# Nur neu kodieren, wenn das Video mindestens so viel ueber dem Ziel liegt.
+# 1.25 heisst: erst ab 25 Prozent Ueberschuss lohnt sich der Aufwand.
+KODIER_SCHWELLE = 1.25
+
+# Dateien, die weniger als so viel MB sparen wuerden, kommen mit MACHEN=nein
+# in den Plan.
+MIN_ERSPARNIS_MB = 300
+
+# Nur Dateien ab dieser Groesse (in GB) werden mit MACHEN=ja vorgeschlagen.
+# 0 bedeutet: keine Untergrenze. Ueber die Kommandozeile: --ab-groesse 16
+MIN_GROESSE_GB = 0
+
+# Bitrate fuer umgewandelte verlustfreie Tonspuren, je nach Kanalzahl.
+EAC3_BITRATE = {1: 128_000, 2: 256_000, 3: 384_000,
+                4: 448_000, 5: 448_000, 6: 640_000}
+
+# ===========================================================================
+# Ab hier ist es Technik - du musst nichts davon aendern
+# ===========================================================================
+
+VIDEO_ENDUNGEN = {".mkv", ".mp4", ".m4v", ".avi", ".ts", ".m2ts"}
+
+VERLUSTFREI = {"truehd", "mlp", "flac", "pcm_s16le", "pcm_s24le",
+               "pcm_bluray", "pcm_dvd", "alac"}
+
+SPRACH_ALIASSE = {
+    "de": "de", "deu": "de", "ger": "de", "german": "de",
+    "en": "en", "eng": "en", "english": "en",
+}
+
+# Grobe Schaetzwerte in Bit pro Sekunde, falls ffprobe keine Bitrate liefert.
+SCHAETZUNG = {
+    "truehd": 5_500_000, "mlp": 5_500_000, "flac": 3_000_000,
+    "pcm_s16le": 4_600_000, "pcm_s24le": 6_900_000, "pcm_bluray": 4_600_000,
+    "eac3": 640_000, "ac3": 448_000, "dts": 1_500_000,
+    "aac": 256_000, "opus": 256_000, "vorbis": 224_000, "mp3": 192_000,
+}
+
+JA_WOERTER = {"ja", "j", "yes", "y", "x", "1", "true", "wahr"}
+
+GB = 1024 ** 3
+MB = 1024 ** 2
+
+PROTOKOLL = None          # wird in main() geoeffnet
+
+
+def sag(text=""):
+    """Schreibt gleichzeitig auf den Bildschirm und ins Protokoll."""
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        # Manche Windows-Konsolen koennen nicht alle Zeichen darstellen.
+        # Dann lieber ein Fragezeichen als ein Absturz.
+        print(text.encode("ascii", "replace").decode("ascii"))
+    if PROTOKOLL:
+        PROTOKOLL.write(text + "\n")
+        PROTOKOLL.flush()
+
+
+# ---------------------------------------------------------------------------
+# Spuren lesen und bewerten
+# ---------------------------------------------------------------------------
+
+def sprache_von(stream):
+    tags = stream.get("tags") or {}
+    roh = (tags.get("language") or tags.get("LANGUAGE") or "").lower().strip()
+    return SPRACH_ALIASSE.get(roh, roh)
+
+
+def ist_kommentar(stream):
+    tags = stream.get("tags") or {}
+    titel = (tags.get("title") or tags.get("TITLE") or "").lower()
+    for wort in ("comment", "kommentar", "descri", "audiodeskription", "hoerfilm"):
+        if wort in titel:
+            return True
+    disp = stream.get("disposition") or {}
+    return bool(disp.get("comment") or disp.get("visual_impaired"))
+
+
+def ist_verlustfrei(stream):
+    codec = (stream.get("codec_name") or "").lower()
+    if codec in VERLUSTFREI:
+        return True
+    profil = (stream.get("profile") or "").upper()
+    return codec == "dts" and ("MA" in profil or "LOSSLESS" in profil)
+
+
+def bitrate_von(stream):
+    """Bitrate der Spur - echt wenn bekannt, sonst geschaetzt."""
+    tags = stream.get("tags") or {}
+    for schluessel in ("bit_rate", "BPS", "BPS-eng", "BPS-de", "BPS-ger"):
+        wert = stream.get(schluessel) or tags.get(schluessel)
+        if wert:
+            try:
+                return int(wert)
+            except (TypeError, ValueError):
+                pass
+    codec = (stream.get("codec_name") or "").lower()
+    kanaele = int(stream.get("channels") or 6)
+    basis = SCHAETZUNG.get(codec, 640_000)
+    if codec in ("truehd", "mlp", "pcm_s16le", "pcm_s24le", "pcm_bluray", "flac"):
+        basis = int(basis * kanaele / 8)
+    return basis
+
+
+def ziel_ton_bitrate(stream):
+    """EAC3 kann hoechstens 5.1 - danach richtet sich auch die Zielbitrate."""
+    return EAC3_BITRATE.get(min(int(stream.get("channels") or 6), 6), 640_000)
+
+
+def waehle_tonspuren(audiospuren):
+    """Sucht pro Sprache die beste Spur. Gibt [(stream, "copy"|"eac3")] zurueck."""
+    gewaehlt = []
+    for sprache in SPRACHEN:
+        kandidaten = [s for s in audiospuren
+                      if sprache_von(s) == sprache and not ist_kommentar(s)]
+        if kandidaten:
+            gewaehlt.append(max(kandidaten,
+                                key=lambda s: (int(s.get("channels") or 0),
+                                               bitrate_von(s))))
+    # Notfall: keine passende Sprache -> beste Spur ueberhaupt, damit der Film
+    # niemals ohne Ton endet.
+    if not gewaehlt:
+        kandidaten = [s for s in audiospuren if not ist_kommentar(s)] or audiospuren
+        if kandidaten:
+            gewaehlt.append(max(kandidaten,
+                                key=lambda s: (int(s.get("channels") or 0),
+                                               bitrate_von(s))))
+    return [(s, "eac3" if ist_verlustfrei(s) else "copy") for s in gewaehlt]
+
+
+# ---------------------------------------------------------------------------
+# Video bewerten
+# ---------------------------------------------------------------------------
+
+def ziel_video_bitrate(hoehe):
+    for grenze in sorted(ZIEL_BITRATE, reverse=True):
+        if hoehe >= grenze:
+            return ZIEL_BITRATE[grenze]
+    return ZIEL_BITRATE[0]
+
+
+def hdr_art(video):
+    """Gibt "SDR", "HDR10", "HLG" oder "DolbyVision" zurueck."""
+    for eintrag in video.get("side_data_list") or []:
+        typ = str(eintrag.get("side_data_type", "")).lower()
+        if "dovi" in typ or "dolby vision" in typ:
+            return "DolbyVision"
+    trc = (video.get("color_transfer") or "").lower()
+    if trc == "smpte2084":
+        return "HDR10"
+    if trc in ("arib-std-b67", "hlg"):
+        return "HLG"
+    return "SDR"
+
+
+def analysiere(datei):
+    """Fragt ffprobe nach allen Spuren. Gibt None zurueck, wenn das misslingt."""
+    befehl = ["ffprobe", "-v", "quiet", "-print_format", "json",
+              "-show_streams", "-show_format", str(datei)]
+    try:
+        # WICHTIG: ffprobe antwortet in UTF-8. Ohne diese Angabe versucht
+        # Windows es mit cp1252 zu lesen und stuerzt bei Umlauten ab.
+        roh = subprocess.run(befehl, capture_output=True, timeout=180)
+        if roh.returncode != 0 or not roh.stdout:
+            return None
+        return json.loads(roh.stdout.decode("utf-8", "replace"))
+    except (subprocess.TimeoutExpired, json.JSONDecodeError,
+            ValueError, OSError):
+        return None
+
+
+def bewerte(datei, info, stufe):
+    """
+    Rechnet fuer eine Datei aus, was sich lohnt.
+    Gibt ein dict mit allen Plan-Angaben zurueck (oder None bei Problemen).
+    """
+    alle = info.get("streams", [])
+    video = next((s for s in alle if s.get("codec_type") == "video"
+                  and (s.get("disposition") or {}).get("attached_pic") != 1), None)
+    audiospuren = [s for s in alle if s.get("codec_type") == "audio"]
+    dauer = float(info.get("format", {}).get("duration") or 0)
+    groesse = int(info.get("format", {}).get("size") or datei.stat().st_size)
+
+    if video is None or dauer <= 0:
+        return None
+
+    gewaehlt = waehle_tonspuren(audiospuren)
+    behalten = {s["index"] for s, _ in gewaehlt}
+
+    # --- Stufe 1: was sparen wir am Ton? ---
+    ton_bits = 0.0
+    for spur in audiospuren:
+        if spur["index"] not in behalten:
+            ton_bits += bitrate_von(spur) * dauer
+    for spur, modus in gewaehlt:
+        if modus == "eac3":
+            ton_bits += max(0, bitrate_von(spur) - ziel_ton_bitrate(spur)) * dauer
+    ton_ersparnis = int(ton_bits / 8)
+
+    # --- Stufe 2: was sparen wir am Video? ---
+    ton_gesamt = sum(bitrate_von(s) for s in audiospuren)
+    video_bitrate = max(0, int(groesse * 8 / dauer) - ton_gesamt)
+    hoehe = int(video.get("height") or 0)
+    ziel_bitrate = ziel_video_bitrate(hoehe)
+    hdr = hdr_art(video)
+
+    video_ersparnis = 0
+    if video_bitrate > ziel_bitrate * KODIER_SCHWELLE:
+        video_ersparnis = int((video_bitrate - ziel_bitrate) * dauer / 8)
+
+    # --- Aktion vorschlagen ---
+    warnungen = []
+    if hdr == "DolbyVision":
+        warnungen.append("Dolby Vision geht beim Kodieren verloren")
+    elif hdr in ("HDR10", "HLG"):
+        warnungen.append(f"{hdr} - nach dem Kodieren Bild pruefen")
+
+    if stufe == 1 or video_ersparnis == 0:
+        aktion, ersparnis = "ton", ton_ersparnis
+    elif stufe == 2:
+        aktion, ersparnis = "ton+video", ton_ersparnis + video_ersparnis
+    else:
+        aktion, ersparnis = "ton+video", ton_ersparnis + video_ersparnis
+
+    # Dolby Vision standardmaessig NICHT kodieren - das waere ein echter Verlust
+    machen = "ja"
+    if ersparnis < MIN_ERSPARNIS_MB * MB:
+        machen = "nein"
+    if MIN_GROESSE_GB and groesse < MIN_GROESSE_GB * GB:
+        machen = "nein"      # Datei ist kleiner als die gesetzte Untergrenze
+    if aktion == "ton+video" and hdr == "DolbyVision":
+        aktion = "ton"
+        ersparnis = ton_ersparnis
+        machen = "ja"
+        if ersparnis < MIN_ERSPARNIS_MB * MB:
+            machen = "nein"
+        if MIN_GROESSE_GB and groesse < MIN_GROESSE_GB * GB:
+            machen = "nein"
+
+    return {
+        "machen": machen,
+        "aktion": aktion,
+        "groesse": groesse,
+        "ersparnis": ersparnis,
+        "ton_ersparnis": ton_ersparnis,
+        "video_ersparnis": video_ersparnis,
+        "video_bitrate": video_bitrate,
+        "ziel_bitrate": ziel_bitrate,
+        "hoehe": hoehe,
+        "codec": video.get("codec_name"),
+        "hdr": hdr,
+        "dauer": dauer,
+        "n_audio": len(audiospuren),
+        "gewaehlt": gewaehlt,
+        "warnung": "; ".join(warnungen),
+    }
+
+
+# ---------------------------------------------------------------------------
+# ffmpeg-Befehl bauen
+# ---------------------------------------------------------------------------
+
+def baue_befehl(quelle, ziel, daten, hwaccel=False):
+    befehl = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-stats"]
+    if hwaccel:
+        befehl += ["-hwaccel", "auto"]
+    befehl += ["-i", str(quelle), "-map", "0:v:0"]
+
+    for stream, _ in daten["gewaehlt"]:
+        befehl += ["-map", f"0:{stream['index']}"]
+
+    # Das Fragezeichen heisst: nimm mit, wenn vorhanden - sonst kein Fehler.
+    # ACHTUNG: Beim Neukodieren (ton+video) duerfen Untertitel und Anhaenge
+    # NICHT mitgemappt werden - ffmpeg 9.0 bleibt damit komplett stehen
+    # (Encoder liefert 7 Frames, dann Stillstand; betrifft hevc_amf UND
+    # libx265). Die Untertitel kommen in einem zweiten Copy-Durchgang dazu,
+    # siehe baue_sub_merge_befehl().
+    if daten["aktion"] != "ton+video":
+        befehl += ["-map", "0:s?", "-map", "0:t?"]
+    befehl += ["-map_chapters", "0", "-map_metadata", "0",
+               "-c", "copy"]
+
+    # --- Video ---
+    if daten["aktion"] == "ton+video":
+        ziel_bit = daten["ziel_bitrate"]
+        if ENCODER.startswith("lib"):
+            # Prozessor-Encoder arbeiten mit CRF statt mit Bitrate
+            befehl += ["-c:v", ENCODER, "-preset", "slow", "-crf", "21"]
+        else:
+            befehl += ["-c:v", ENCODER, "-quality", "quality",
+                       "-rc", "vbr_peak",
+                       "-b:v", str(ziel_bit),
+                       "-maxrate", str(int(ziel_bit * 1.6)),
+                       "-bufsize", str(int(ziel_bit * 2))]
+            if ENCODER == "hevc_amf":
+                # AMF schreibt sonst Level 5.2 in den Header - PC-Player
+                # ignorieren das, aber der LG-TV lehnt die Datei dann komplett
+                # ab ("Datei wird nicht erkannt"). 5.1 reicht bis 4K/60.
+                befehl += ["-level", "5.1", "-tier", "main"]
+        # Farbraum weitergeben, sonst wirkt HDR-Material blass
+        if daten["hdr"] in ("HDR10", "DolbyVision"):
+            befehl += ["-pix_fmt", "p010le" if not ENCODER.startswith("lib")
+                       else "yuv420p10le",
+                       "-color_primaries", "bt2020",
+                       "-color_trc", "smpte2084",
+                       "-colorspace", "bt2020nc"]
+        elif daten["hdr"] == "HLG":
+            befehl += ["-pix_fmt", "p010le" if not ENCODER.startswith("lib")
+                       else "yuv420p10le",
+                       "-color_primaries", "bt2020",
+                       "-color_trc", "arib-std-b67",
+                       "-colorspace", "bt2020nc"]
+
+    # --- Ton ---
+    for position, (stream, modus) in enumerate(daten["gewaehlt"]):
+        if modus == "eac3":
+            kanaele = int(stream.get("channels") or 6)
+            befehl += [f"-c:a:{position}", "eac3",
+                       f"-b:a:{position}", str(ziel_ton_bitrate(stream))]
+            if kanaele > 6:
+                befehl += [f"-ac:a:{position}", "6"]
+            sprache = (sprache_von(stream) or "??").upper()
+            layout = "5.1" if min(kanaele, 6) >= 6 else "2.0"
+            befehl += [f"-metadata:s:a:{position}", f"title={sprache} EAC3 {layout}"]
+
+    befehl.append(str(ziel))
+    return befehl
+
+
+# Text-Untertitel, die Matroska nicht aufnehmen kann - werden nach SRT gewandelt
+SUBS_NACH_SRT = {"mov_text", "tx3g", "text"}
+
+
+def sub_streams_von(info):
+    """[(index, codec_name)] aller Untertitelspuren aus einem ffprobe-Ergebnis."""
+    return [(s["index"], (s.get("codec_name") or "").lower())
+            for s in (info or {}).get("streams", [])
+            if s.get("codec_type") == "subtitle"]
+
+
+def hat_anhaenge(info):
+    return any(s.get("codec_type") == "attachment"
+               for s in (info or {}).get("streams", []))
+
+
+def baue_sub_merge_befehl(encodiert, quelle, ziel, subs):
+    """
+    Zweiter Durchgang nach dem Neukodieren: Untertitel und Anhaenge aus dem
+    Original dazumuxen. Als reiner Copy-Lauf ist das vom ffmpeg-9.0-Haenger
+    (siehe baue_befehl) nicht betroffen; er muss dafuer allerdings das
+    Original einmal komplett durchlesen (bei grossen Dateien einige Minuten).
+    Text-Subs aus MP4-Quellen (mov_text) kann MKV nicht per Copy aufnehmen -
+    die werden nach SRT gewandelt, alles andere wird kopiert.
+    """
+    befehl = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-stats",
+              "-i", str(encodiert), "-i", str(quelle), "-map", "0"]
+    for index, _ in subs:
+        befehl += ["-map", f"1:{index}"]
+    befehl += ["-map", "1:t?", "-c", "copy"]
+    for position, (_, codec) in enumerate(subs):
+        if codec in SUBS_NACH_SRT:
+            befehl += [f"-c:s:{position}", "srt"]
+    befehl.append(str(ziel))
+    return befehl
+
+
+# ---------------------------------------------------------------------------
+# Schritt 1: planen
+# ---------------------------------------------------------------------------
+
+PLAN_SPALTEN = ["NR", "MACHEN", "AKTION", "SPART_GB", "GROESSE_GB", "NEU_GB",
+                "VIDEO_MBIT", "ZIEL_MBIT", "AUFLOESUNG", "HDR", "CODEC",
+                "TONSPUREN", "BEHALTE", "WARNUNG", "DATEI"]
+
+
+def planen(args, quelle_wurzel):
+    # Versteckte Ordner (Namen mit fuehrendem Punkt) werden uebersprungen
+    dateien = sorted(
+        p for p in quelle_wurzel.rglob("*")
+        if p.is_file() and p.suffix.lower() in VIDEO_ENDUNGEN
+        and not any(t.startswith(".") for t in p.relative_to(quelle_wurzel).parts))
+    if args.filter:
+        dateien = [p for p in dateien if args.filter.lower() in str(p).lower()]
+
+    sag(f"{len(dateien)} Videodateien gefunden. Analysiere ...")
+    sag()
+
+    zeilen = []
+    fehler = []
+    for nummer, datei in enumerate(dateien, 1):
+        if nummer % 50 == 0:
+            sag(f"   ... {nummer}/{len(dateien)}")
+        # Eine einzelne kaputte Datei darf niemals den ganzen Durchlauf killen
+        try:
+            info = analysiere(datei)
+            daten = bewerte(datei, info, args.stufe) if info else None
+        except Exception as problem:                     # noqa: BLE001
+            daten = None
+            sag(f"   Problem bei {datei.name}: {problem}")
+        if daten is None:
+            fehler.append(str(datei.relative_to(quelle_wurzel)))
+            continue
+        daten["pfad"] = str(datei.relative_to(quelle_wurzel))
+        zeilen.append(daten)
+
+    zeilen.sort(key=lambda d: -d["ersparnis"])
+
+    with open(args.plan, "w", newline="", encoding="utf-8-sig") as f:
+        schreiber = csv.writer(f, delimiter=";")
+        schreiber.writerow(PLAN_SPALTEN)
+        for nummer, d in enumerate(zeilen, 1):
+            behalte = ", ".join(
+                f"{sprache_von(s) or '??'}/{s.get('codec_name')}"
+                f"{'->eac3' if m == 'eac3' else ''}"
+                for s, m in d["gewaehlt"])
+            schreiber.writerow([
+                nummer, d["machen"], d["aktion"],
+                f"{d['ersparnis'] / GB:.2f}".replace(".", ","),
+                f"{d['groesse'] / GB:.2f}".replace(".", ","),
+                f"{(d['groesse'] - d['ersparnis']) / GB:.2f}".replace(".", ","),
+                f"{d['video_bitrate'] / 1e6:.1f}".replace(".", ","),
+                f"{d['ziel_bitrate'] / 1e6:.1f}".replace(".", ","),
+                f"{d['hoehe']}p", d["hdr"], d["codec"],
+                d["n_audio"], behalte, d["warnung"], d["pfad"],
+            ])
+
+    ja = [d for d in zeilen if d["machen"] == "ja"]
+    nur_ton = [d for d in ja if d["aktion"] == "ton"]
+    mit_video = [d for d in ja if d["aktion"] == "ton+video"]
+
+    sag()
+    sag("=" * 70)
+    sag("SIMULATION - es wurde NICHTS geaendert")
+    sag("=" * 70)
+    if MIN_GROESSE_GB:
+        sag(f"Untergrenze            : nur Dateien ab {MIN_GROESSE_GB:g} GB")
+    sag(f"Dateien analysiert     : {len(zeilen)}")
+    sag(f"Nicht lesbar           : {len(fehler)}")
+    sag(f"Groesse gesamt         : {sum(d['groesse'] for d in zeilen) / GB:,.0f} GB")
+    sag()
+    sag(f"Vorgeschlagen (MACHEN=ja): {len(ja)} Dateien")
+    sag(f"  davon nur Ton          : {len(nur_ton):>4}  "
+        f"spart {sum(d['ersparnis'] for d in nur_ton) / GB:>7,.0f} GB")
+    sag(f"  davon Ton + Video      : {len(mit_video):>4}  "
+        f"spart {sum(d['ersparnis'] for d in mit_video) / GB:>7,.0f} GB")
+    sag(f"  ERSPARNIS GESAMT       : {sum(d['ersparnis'] for d in ja) / GB:>12,.0f} GB")
+    sag()
+    if fehler:
+        sag("Nicht lesbare Dateien:")
+        for f in fehler[:10]:
+            sag(f"   {f}")
+        sag()
+    sag("Die 10 groessten Einsparungen:")
+    for d in zeilen[:10]:
+        sag(f"   {d['ersparnis'] / GB:>6.1f} GB  "
+            f"{d['groesse'] / GB:>6.1f} -> {(d['groesse'] - d['ersparnis']) / GB:>6.1f} GB  "
+            f"[{d['aktion']}]  {d['pfad'][:52]}")
+    sag()
+    sag(f"Plan geschrieben: {args.plan}")
+    sag()
+    sag("So geht es weiter:")
+    sag(f"  1. Oeffne {args.plan} in Excel oder LibreOffice.")
+    sag("  2. Setze die Spalte MACHEN auf ja oder nein, wie du moechtest.")
+    sag("     In AKTION kannst du zwischen 'ton' und 'ton+video' wechseln.")
+    sag("  3. Speichern (als CSV mit Semikolon!), dann:")
+    sag(f"     python {Path(sys.argv[0]).name} --run")
+
+
+# ---------------------------------------------------------------------------
+# Schritt 2: ausfuehren
+# ---------------------------------------------------------------------------
+
+def ausfuehren(args, quelle_wurzel, ziel_wurzel):
+    plan_datei = Path(args.plan)
+    if not plan_datei.exists():
+        sys.exit(f"FEHLER: {plan_datei} nicht gefunden. Erst ohne --run starten.")
+
+    with open(plan_datei, newline="", encoding="utf-8-sig") as f:
+        alle_zeilen = list(csv.DictReader(f, delimiter=";"))
+
+    aufgaben = [z for z in alle_zeilen
+                if (z.get("MACHEN") or "").strip().lower() in JA_WOERTER]
+    if args.filter:
+        aufgaben = [z for z in aufgaben
+                    if args.filter.lower() in (z.get("DATEI") or "").lower()]
+    if args.limit:
+        aufgaben = aufgaben[:args.limit]
+
+    sag(f"Plan: {len(alle_zeilen)} Zeilen, davon {len(aufgaben)} mit MACHEN=ja"
+        + (f" (auf {args.limit} begrenzt)" if args.limit else ""))
+    sag()
+
+    fertig = uebersprungen = fehler = 0
+    gespart_gesamt = 0
+
+    for nummer, zeile in enumerate(aufgaben, 1):
+        rel = zeile["DATEI"]
+        quelle = quelle_wurzel / rel
+        aktion = (zeile.get("AKTION") or "ton").strip().lower()
+        kopf = f"[{nummer}/{len(aufgaben)}] {rel}"
+
+        if not quelle.exists():
+            sag(f"{kopf}\n      UEBERSPRUNGEN: Datei nicht gefunden")
+            uebersprungen += 1
+            continue
+
+        # Immer frisch nachschauen - der Plan koennte veraltet sein
+        info = analysiere(quelle)
+        if info is None:
+            sag(f"{kopf}\n      FEHLER: nicht lesbar")
+            fehler += 1
+            continue
+        daten = bewerte(quelle, info, 3)
+        if daten is None:
+            sag(f"{kopf}\n      FEHLER: keine Videospur gefunden")
+            fehler += 1
+            continue
+        daten["aktion"] = aktion if aktion in ("ton", "ton+video") else "ton"
+
+        ziel = ziel_wurzel / Path(rel).with_suffix(".mkv")
+        if ziel.exists() and ziel.stat().st_size > 0:
+            sag(f"{kopf}\n      uebersprungen: gibt es im Zielordner schon")
+            uebersprungen += 1
+            continue
+
+        vorher = quelle.stat().st_size
+        sag(kopf)
+        sag(f"      {aktion}  |  {vorher / GB:.1f} GB  |  {daten['hoehe']}p "
+            f"{daten['hdr']}  |  Video {daten['video_bitrate'] / 1e6:.1f} Mbit/s"
+            + (f" -> {daten['ziel_bitrate'] / 1e6:.1f} Mbit/s"
+               if aktion == "ton+video" else ""))
+        if daten["warnung"] and aktion == "ton+video":
+            sag(f"      Achtung: {daten['warnung']}")
+
+        # Waehrend der Arbeit unter einem Zwischennamen speichern. Die Endung
+        # muss .mkv bleiben, sonst weiss ffmpeg nicht, welches Format gemeint ist.
+        temp = ziel.with_name(ziel.stem + ".unfertig.mkv")
+        befehl = baue_befehl(quelle, temp, daten, hwaccel=args.hwaccel)
+
+        subs = sub_streams_von(info)
+        merge_noetig = daten["aktion"] == "ton+video" and (subs or hat_anhaenge(info))
+
+        if args.testlauf:
+            sag("      TESTLAUF, nichts wird ausgefuehrt. Befehl waere:")
+            sag("      " + " ".join(f'"{t}"' if " " in t else t for t in befehl))
+            if merge_noetig:
+                merge = baue_sub_merge_befehl(
+                    temp, quelle, ziel.with_name(ziel.stem + ".subs.mkv"), subs)
+                sag("      danach Untertitel dazu:")
+                sag("      " + " ".join(f'"{t}"' if " " in t else t for t in merge))
+            continue
+
+        ziel.parent.mkdir(parents=True, exist_ok=True)
+        start = time.time()
+        ergebnis = subprocess.run(befehl)
+        dauer_lauf = time.time() - start
+
+        if ergebnis.returncode != 0 or not temp.exists():
+            sag(f"      FEHLER: ffmpeg hat abgebrochen (Code {ergebnis.returncode})")
+            temp.unlink(missing_ok=True)
+            fehler += 1
+            continue
+
+        # Sicherheitspruefung: hat die neue Datei dieselbe Laufzeit?
+        pruefung = analysiere(temp)
+        neue_dauer = float((pruefung or {}).get("format", {}).get("duration") or 0)
+        if daten["dauer"] and abs(neue_dauer - daten["dauer"]) > 2:
+            sag(f"      FEHLER: Laufzeit weicht ab ({neue_dauer:.0f}s statt "
+                f"{daten['dauer']:.0f}s) - Datei verworfen")
+            temp.unlink(missing_ok=True)
+            fehler += 1
+            continue
+
+        # Beim Neukodieren fehlen die Untertitel noch (ffmpeg-9.0-Haenger,
+        # siehe baue_befehl) - jetzt per Copy-Durchgang aus dem Original holen.
+        if merge_noetig:
+            sag("      uebernehme Untertitel aus dem Original ...")
+            temp2 = ziel.with_name(ziel.stem + ".subs.mkv")
+            merge = baue_sub_merge_befehl(temp, quelle, temp2, subs)
+            erg2 = subprocess.run(merge)
+            if (erg2.returncode == 0 and temp2.exists()
+                    and temp2.stat().st_size >= temp.stat().st_size):
+                temp.unlink()
+                temp = temp2
+            else:
+                # Lieber ein Film ohne Untertitel als gar keiner
+                temp2.unlink(missing_ok=True)
+                sag("      WARNUNG: Untertitel-Uebernahme fehlgeschlagen - "
+                    "Datei bleibt ohne Untertitel")
+
+        temp.rename(ziel)
+        nachher = ziel.stat().st_size
+        gespart_gesamt += vorher - nachher
+        fertig += 1
+        sag(f"      fertig in {dauer_lauf / 60:.1f} min  |  "
+            f"{vorher / GB:.1f} -> {nachher / GB:.1f} GB  |  "
+            f"gespart {(vorher - nachher) / GB:.1f} GB  |  "
+            f"Summe {gespart_gesamt / GB:.0f} GB")
+        sag()
+
+    sag("=" * 70)
+    sag(f"Fertig         : {fertig}")
+    sag(f"Uebersprungen  : {uebersprungen}")
+    sag(f"Fehler         : {fehler}")
+    sag(f"Gespart gesamt : {gespart_gesamt / GB:,.1f} GB")
+    sag()
+    sag(f"Die neuen Dateien liegen in: {ziel_wurzel}")
+    sag("Deine Originale wurden NICHT angefasst. Schau dir die neuen Dateien an,")
+    sag("und wenn alles passt, schiebt dieser Befehl sie automatisch zurueck:")
+    sag(f"  python {Path(sys.argv[0]).name} --zurueck --run")
+
+
+# ---------------------------------------------------------------------------
+# Schritt 3: fertige Dateien zurueck in den Quellordner schieben
+# ---------------------------------------------------------------------------
+
+def finde_originale(ziel_pfad):
+    """Alle Videodateien im Zielordner-Pendant mit demselben Namensstamm."""
+    if not ziel_pfad.parent.is_dir():
+        return []
+    stamm = ziel_pfad.stem.lower()
+    return sorted(f for f in ziel_pfad.parent.iterdir()
+                  if f.is_file() and f.suffix.lower() in VIDEO_ENDUNGEN
+                  and f.stem.lower() == stamm)
+
+
+def zurueckschieben(args, quelle_wurzel, ziel_wurzel):
+    sicherung_wurzel = Path(args.sicherung) if args.sicherung else None
+
+    # Halbfertige Dateien (Abbruch waehrend des Kodierens) nie anfassen
+    dateien = sorted(
+        p for p in ziel_wurzel.rglob("*")
+        if p.is_file() and p.suffix.lower() in VIDEO_ENDUNGEN
+        and not p.name.lower().endswith(".unfertig.mkv"))
+    if args.filter:
+        dateien = [p for p in dateien if args.filter.lower() in str(p).lower()]
+    if args.limit:
+        dateien = dateien[:args.limit]
+
+    if not dateien:
+        sag(f"Keine fertigen Dateien in {ziel_wurzel} gefunden - nichts zu tun.")
+        return
+
+    sag(f"{len(dateien)} fertige Dateien in {ziel_wurzel} gefunden.")
+    if sicherung_wurzel:
+        sag(f"Originale werden nach {sicherung_wurzel} verschoben.")
+    else:
+        sag("Originale werden GELOESCHT (mit --sicherung ORDNER stattdessen sichern).")
+    sag()
+
+    verschoben = fehler = 0
+    freigegeben = 0
+
+    for nummer, datei in enumerate(dateien, 1):
+        rel = datei.relative_to(ziel_wurzel)
+        ziel_pfad = quelle_wurzel / rel
+        originale = finde_originale(ziel_pfad)
+        groesse_alt = sum(o.stat().st_size for o in originale)
+        groesse_neu = datei.stat().st_size
+        kopf = f"[{nummer}/{len(dateien)}] {rel}"
+
+        if groesse_neu == 0:
+            sag(f"{kopf}\n      FEHLER: Datei ist leer - bleibt liegen")
+            fehler += 1
+            continue
+
+        if not args.run:
+            if originale:
+                was = "gesichert" if sicherung_wurzel else "geloescht"
+                sag(f"{kopf}\n      wuerde Original ersetzen "
+                    f"({groesse_alt / GB:.1f} -> {groesse_neu / GB:.1f} GB, "
+                    f"Original wird {was})")
+            else:
+                sag(f"{kopf}\n      Original fehlt - wuerde nur verschoben")
+            verschoben += 1
+            freigegeben += groesse_alt - groesse_neu
+            continue
+
+        # Sicherheitspruefung: ist die neue Datei lesbar und gleich lang?
+        info = analysiere(datei)
+        neue_dauer = float((info or {}).get("format", {}).get("duration") or 0)
+        if neue_dauer <= 0:
+            sag(f"{kopf}\n      FEHLER: nicht lesbar - bleibt liegen")
+            fehler += 1
+            continue
+        if originale:
+            info_alt = analysiere(originale[0])
+            alte_dauer = float((info_alt or {}).get("format", {})
+                               .get("duration") or 0)
+            if alte_dauer and abs(neue_dauer - alte_dauer) > 2:
+                sag(f"{kopf}\n      FEHLER: Laufzeit weicht ab "
+                    f"({neue_dauer:.0f}s statt {alte_dauer:.0f}s) - "
+                    f"nichts geaendert")
+                fehler += 1
+                continue
+
+        # Originale erst beiseite raeumen (Sicherung oder Zwischenname),
+        # damit sie bei einem Fehler wiederherstellbar sind.
+        beiseite = []          # [(jetzt, vorher)]
+        try:
+            for orig in originale:
+                if sicherung_wurzel:
+                    ablage = sicherung_wurzel / orig.relative_to(quelle_wurzel)
+                    ablage.parent.mkdir(parents=True, exist_ok=True)
+                else:
+                    ablage = orig.with_name(orig.name + ".alt")
+                    ablage.unlink(missing_ok=True)   # Rest eines fruehen Abbruchs
+                shutil.move(str(orig), str(ablage))
+                beiseite.append((ablage, orig))
+
+            ziel_pfad.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(datei), str(ziel_pfad))
+        except OSError as problem:
+            sag(f"{kopf}\n      FEHLER: {problem} - stelle Originale wieder her")
+            for jetzt, vorher in reversed(beiseite):
+                try:
+                    shutil.move(str(jetzt), str(vorher))
+                except OSError:
+                    sag(f"      ACHTUNG: {vorher.name} liegt noch unter {jetzt}")
+            fehler += 1
+            continue
+
+        # Erst jetzt, wo die neue Datei sicher am Platz ist, endgueltig loeschen
+        if not sicherung_wurzel:
+            for jetzt, _ in beiseite:
+                jetzt.unlink(missing_ok=True)
+
+        verschoben += 1
+        freigegeben += groesse_alt - groesse_neu
+        sag(f"{kopf}\n      zurueckgeschoben nach {ziel_pfad.parent}"
+            + ("" if originale else "  (kein Original vorhanden)"))
+
+    # Leergewordene Ordner im Zielordner aufraeumen (tiefste zuerst)
+    if args.run:
+        for ordner in sorted((d for d in ziel_wurzel.rglob("*") if d.is_dir()),
+                             key=lambda d: -len(d.parts)):
+            try:
+                ordner.rmdir()             # klappt nur, wenn wirklich leer
+            except OSError:
+                pass
+
+    sag()
+    sag("=" * 70)
+    if args.run:
+        sag(f"Zurueckgeschoben : {verschoben}")
+        sag(f"Fehler           : {fehler}")
+        sag(f"Platz freigegeben: {max(freigegeben, 0) / GB:,.1f} GB")
+    else:
+        sag("SIMULATION - es wurde NICHTS geaendert")
+        sag(f"Wuerde zurueckschieben : {verschoben}")
+        sag(f"Platz wird frei        : {max(freigegeben, 0) / GB:,.1f} GB")
+        sag()
+        sag("Wenn das so passt:")
+        sag(f"  python {Path(sys.argv[0]).name} --zurueck --run")
+
+
+# ---------------------------------------------------------------------------
+
+def main():
+    global ENCODER, MIN_ERSPARNIS_MB, MIN_GROESSE_GB, PROTOKOLL
+
+    p = argparse.ArgumentParser(
+        description="Verkleinert eine Filmbibliothek - immer erst als Simulation.")
+    p.add_argument("--run", action="store_true",
+                   help="Den Plan wirklich abarbeiten. Ohne das wird nur geplant.")
+    p.add_argument("--zurueck", action="store_true",
+                   help="Fertige Dateien aus dem Zielordner an die Stelle der "
+                        "Originale schieben. Ohne --run nur als Vorschau.")
+    p.add_argument("--sicherung", default="", metavar="ORDNER",
+                   help="Beim Zurueckschieben die Originale in diesen Ordner "
+                        "verschieben, statt sie zu loeschen.")
+    p.add_argument("--stufe", type=int, choices=[1, 2, 3], default=3,
+                   help="1 = nur Ton, 2 = Ton und Video, 3 = beides abwaegen (Standard)")
+    p.add_argument("--quelle", default=QUELLE)
+    p.add_argument("--ziel", default=ZIEL)
+    p.add_argument("--plan", default="plan.csv")
+    p.add_argument("--log", default="log.txt")
+    p.add_argument("--limit", type=int, default=0,
+                   help="Nur die ersten N Aufgaben abarbeiten")
+    p.add_argument("--filter", default="",
+                   help="Nur Dateien, deren Pfad diesen Text enthaelt")
+    p.add_argument("--testlauf", action="store_true",
+                   help="Mit --run: zeigt nur die ffmpeg-Befehle an, fuehrt sie nicht aus")
+    p.add_argument("--encoder", default=ENCODER,
+                   help=f"Video-Encoder fuer Stufe 2 (Standard: {ENCODER})")
+    p.add_argument("--min-ersparnis", type=int, default=MIN_ERSPARNIS_MB,
+                   dest="min_ersparnis",
+                   help="Ab wie vielen MB Ersparnis eine Datei mit ja vorgeschlagen wird")
+    p.add_argument("--ab-groesse", type=float, default=MIN_GROESSE_GB,
+                   dest="ab_groesse", metavar="GB",
+                   help="Nur Dateien ab dieser Groesse in GB anfassen, z.B. --ab-groesse 16")
+    p.add_argument("--hwaccel", action="store_true",
+                   help="Auch beim Dekodieren die Grafikkarte nutzen (schneller, "
+                        "kann aber bei manchen Dateien Probleme machen)")
+    args = p.parse_args()
+
+    # Bildschirmausgabe auf UTF-8 umstellen, damit Umlaute und Sonderzeichen
+    # in Dateinamen die Ausgabe nicht zum Absturz bringen.
+    for kanal in (sys.stdout, sys.stderr):
+        try:
+            kanal.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+    ENCODER = args.encoder
+    MIN_ERSPARNIS_MB = args.min_ersparnis
+    MIN_GROESSE_GB = args.ab_groesse
+
+    quelle_wurzel = Path(args.quelle)
+    ziel_wurzel = Path(args.ziel)
+
+    if not quelle_wurzel.is_dir():
+        sys.exit(f"FEHLER: Quellordner nicht gefunden: {quelle_wurzel}")
+    if ziel_wurzel == quelle_wurzel or quelle_wurzel in ziel_wurzel.parents:
+        sys.exit("FEHLER: Der Zielordner darf nicht im Quellordner liegen.")
+    if args.zurueck and not ziel_wurzel.is_dir():
+        sys.exit(f"FEHLER: Zielordner nicht gefunden: {ziel_wurzel}")
+    if args.sicherung:
+        sicherung = Path(args.sicherung)
+        if sicherung == quelle_wurzel or quelle_wurzel in sicherung.parents:
+            sys.exit("FEHLER: Der Sicherungsordner darf nicht im Quellordner "
+                     "liegen - der naechste Plan wuerde ihn sonst mitscannen.")
+    for werkzeug in ("ffmpeg", "ffprobe"):
+        if shutil.which(werkzeug) is None:
+            sys.exit(f"FEHLER: '{werkzeug}' nicht gefunden. Ist ffmpeg im PATH?")
+
+    if args.zurueck:
+        modus = "ZURUECKSCHIEBEN" if args.run else "ZURUECKSCHIEBEN (Vorschau)"
+    else:
+        modus = "AUSFUEHREN" if args.run else "SIMULATION"
+
+    PROTOKOLL = open(args.log, "a", encoding="utf-8")
+    sag()
+    sag("#" * 70)
+    sag(f"# {datetime.now():%Y-%m-%d %H:%M:%S}   {modus}"
+        f"{'  (Testlauf)' if args.testlauf else ''}")
+    sag(f"# Quelle : {quelle_wurzel}")
+    sag(f"# Ziel   : {ziel_wurzel}")
+    if args.zurueck and args.sicherung:
+        sag(f"# Sicherung: {args.sicherung}")
+    if args.run and not args.zurueck:
+        sag(f"# Encoder: {ENCODER}")
+    sag("#" * 70)
+    sag()
+
+    try:
+        if args.zurueck:
+            zurueckschieben(args, quelle_wurzel, ziel_wurzel)
+        elif args.run:
+            ausfuehren(args, quelle_wurzel, ziel_wurzel)
+        else:
+            planen(args, quelle_wurzel)
+    finally:
+        sag(f"\nProtokoll: {args.log}")
+        PROTOKOLL.close()
+
+
+if __name__ == "__main__":
+    main()

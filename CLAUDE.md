@@ -13,12 +13,64 @@ python dv_remux_gui.py
 ## Zweck
 
 `dv_remux_gui.py` ist nur der Einstiegspunkt; die Logik liegt im Paket `dv_remux/`.
-Die Version steht an **einer** Stelle: `konstanten.py` → `VERSION` (aktuell **5.9.2**).
+Die Version steht an **einer** Stelle: `konstanten.py` → `VERSION` (aktuell **5.11.1**).
 
 Drei Betriebsmodi (Toggle-Buttons in der GUI, Config-Key `"modus"`):
-- **`"filme"`** – ein MKV pro Unterordner, steuert `verarbeite_sammlung()`
+- **`"filme"`** – steuert `verarbeite_sammlung()`. `_sammle_filme()` akzeptiert
+  **beide** Ablagearten: ein Unterordner je Film (`Root/Film/Film.mkv`) *und*
+  lose MKVs direkt im Root (`Root/Film.mkv`). Bei loser Ablage ist der Root
+  zugleich der Filmordner und die NFO heißt `<Film>.nfo`, nicht `movie.nfo`
 - **`"serien"`** – Show/Staffel/Episode-Struktur, steuert `verarbeite_serien()`; überspringt Trickplay-Ordner (`trickplay` im Pfad). Ein Ordner zählt auch dann als Staffel, wenn er selbst MKVs enthält
 - **`"ordner"`** – genau ein Film-Ordner, steuert `verarbeite_einzelordner()`
+
+## ffmpeg-9.0-Falle: Re-Encode + Untertitel-Copy friert ein
+
+**ffmpeg 9.0 bleibt beim Video-Re-Encode komplett stehen, sobald Untertitel
+oder Anhänge per `-c copy` mitgemappt sind** (empirisch verifiziert, Aug 2026):
+der Encoder liefert ~7 Frames, dann Stillstand **ohne Fehlermeldung**, 0 Bytes
+geschrieben. Betrifft `hevc_amf` **und** `libx265` – kein GPU-Problem;
+`-max_interleave_delta 0` hilft nicht. Reiner Stream-Copy (der gesamte
+Remux-Teil dieses Tools) ist **nicht** betroffen.
+
+- Workaround in `Filme verkleinern/Filme_verkleinern.py`: Zwei-Pass –
+  erst Video+Ton encoden (ohne Subs), dann ein Copy-Durchgang, der
+  Subs/Anhänge aus dem Original dazumuxt (`baue_sub_merge_befehl()`;
+  liest das Original einmal komplett mit ~16×). `mov_text` aus MP4-Quellen
+  wird dabei nach SRT gewandelt – MKV nimmt mov_text nicht per Copy an.
+- **Der Hänger ist MKV-Muxer-spezifisch und pro Spur unvorhersehbar:** an
+  derselben echten Datei hingen SRT-Copy-Spuren, während eine PGS-Spur
+  durchlief; synthetische ffmpeg-eigene MKVs hängen nie. Der
+  MP4/`mov_text`-Pfad des Video-Konverters (`dv_remux/konverter.py`,
+  Untertitel werden **transkodiert**, nicht kopiert) lief in allen Tests
+  sauber durch – auch mit den nachweislich hängenden Quell-Spuren. Als
+  Schutz vor künftigen stillen Hängern hat `konvertiere_datei()` seit
+  v5.11.1 trotzdem einen **Watchdog** (`STALL_TIMEOUT_S`, 5 min ohne
+  ffmpeg-Ausgabe → kill → normale Fallback-Kette); das stderr-Lesen läuft
+  dafür in einem Hilfsthread, wodurch auch der Stopp-Knopf bei stummem
+  ffmpeg wieder reagiert.
+- **`hevc_amf` schreibt ohne explizite Vorgabe Level 5.2 in den Header**
+  (sogar bei 1080p). PC-Player ignorieren das Feld, der LG G4 lehnt solche
+  Dateien komplett ab („wird nicht erkannt"). Deshalb setzen beide
+  Encode-Pfade (`konverter.py` und `Filme verkleinern`) jetzt explizit
+  `-level 5.1 -tier main` (deckt 4K/60 ab). `h264_amf` wählt sein Level
+  selbst korrekt (4.2 bei 1080p).
+- Positivbefund am Rande: `hevc_amf` reicht unter ffmpeg 9.0 statische
+  HDR10-Metadaten (Mastering Display, MaxCLL/MaxFALL) vollständig durch –
+  HDR10 übersteht den Re-Encode komplett (verifiziert an Flight Risk 2025
+  und Borderlands 2024). HDR10+-Dynamikdaten und DV-RPU dagegen nicht.
+
+## Unterordner „Filme verkleinern"
+
+Eigenständiges Werkzeug (CLI `Filme_verkleinern.py` + GUI
+`Filme_verkleinern_GUI.py`, eigene Nutzdaten `plan.csv`/`log.txt`/
+`gui_config.json` per `.gitignore` ausgeschlossen). Drei Schritte:
+Planen (schreibt `plan.csv`) → `--run` (Ton entrümpeln/EAC3 + optional
+Re-Encode nach `Y:\_slim`) → `--zurueck --run` (fertige Dateien automatisch
+an die Originalstelle, Zuordnung über die gespiegelte Ordnerstruktur;
+Laufzeitprüfung ±2 s vor jedem Ersetzen). Die GUI ist ein
+Subprocess-Wrapper im Stil von `dv_remux/gui.py` mit Plan-Editor
+(MACHEN/AKTION direkt in der Tabelle umschalten). DV-Quellen werden nie
+neu kodiert, nur der Ton wird angefasst.
 
 ## Dolby-Vision-Box und anamorphe Quellen (Stolperfallen)
 
@@ -114,6 +166,47 @@ Hauptfensters (`remuxed`/`fehler`) und die des Konverters
   `ffbin` – keine eigenen Pfad-Config-Keys anlegen
 - Eigene Config-Keys nur mit Präfix `konv_`; `App._config_dict()` baut auf
   `self.cfg` auf, damit die Keys des jeweils anderen Fensters erhalten bleiben
+
+## Sicherungsordner wird nie mitgescannt
+
+`_ist_sicherungsordner()` (worker.py) hält den Backup-Ordner aus dem Scan heraus –
+den Standardnamen `SICHERUNGS_ORDNER_NAME` (`"old MKV"`) und, falls gesetzt, den
+konfigurierten globalen Sicherungspfad. Ohne das sammelt der nächste Lauf bereits
+gesicherte Originale wieder ein und legt das Ergebnis mitten ins Backup.
+Geprüft werden nur **Unterordner** des gescannten Roots – wer den Sicherungsordner
+absichtlich verarbeiten will, wählt ihn direkt als Root.
+
+## Dolby-Vision-Profile: was womit passiert
+
+Die Fallunterscheidung steht in allen drei Workern direkt nach `ermittle_dv_profil()`
+(`ist_p5` / `ist_p7`). Sie sieht ähnlich aus, hat aber **zwei völlig verschiedene
+Begründungen** – wer hier etwas ändert, sollte beide kennen:
+
+| Quelle | Basislayer | Behandlung | Sample-Entry + Box |
+|---|---|---|---|
+| Profil 5 | IPT-PQ-C2, **kein** HDR10 | **keine** Konvertierung, nativ durchgereicht | `dvh1` + `dvcC`, compat_id 0 |
+| Profil 7 | BT.2020/PQ, echtes HDR10 | `dovi_tool -m 2 convert --discard` → 8.1 | `hvc1` + `dvvC`, compat_id 1 |
+| Profil 8 / 10 | – | nichts | Standardpfad |
+
+**Warum Profil 7 konvertiert werden darf und Profil 5 nicht:** dovi_tool fasst
+ausschließlich die RPU an, nie ein Pixel. Bei Profil 5 bliebe der Basislayer damit
+IPT-PQ-C2, und ein 8.1-Record würde einen HDR10-Basislayer behaupten, den es nicht
+gibt – am LG G4 und in Jellyfin führte genau das zu „Datei kann nicht erkannt
+werden" (siehe die Warnung an `konvertiere_dv_p5_zu_p8`, die deshalb tot ist und
+nicht reaktiviert werden darf). Bei Profil 7 ist der Basislayer schon HDR10; nach
+dem Verwerfen des Enhancement-Layers stimmt der 8.1-Record.
+
+`konvertiere_dv_p7_zu_p8()` (pipeline.py) baut die MP4 **selbst** zusammen und setzt
+die Box – im Profil-7-Zweig also weder `remux_zu_mp4()` noch `nachbearbeite_dv_mp4()`
+zusätzlich aufrufen. Fehlt dovi_tool, bleibt `ist_p7` False und es läuft der normale
+Remux; die Signalisierung ist dann möglicherweise nicht korrekt, das ist im Log
+vermerkt und bislang **nicht an echter Hardware geprüft**.
+
+Ab FFmpeg 9.0 gibt es für den EL-Auswurf alternativ den Bitstream-Filter
+`dovi_split=mode=bl_rpu`. Der ersetzt aber nur Schritt 1+2a, nicht die
+RPU-Konvertierung – dovi_tool bleibt nötig.
+
+`tools/dv_profil_scan.py` listet auf, welche Profile in einer Bibliothek vorkommen.
 
 ## Verarbeitungs-Pipeline
 

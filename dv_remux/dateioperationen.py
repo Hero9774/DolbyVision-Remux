@@ -5,7 +5,7 @@ import queue
 import shutil
 from pathlib import Path
 
-from dv_remux.konstanten import LOKALE_KOPIE_PUFFER
+from dv_remux.konstanten import LOKALE_KOPIE_PUFFER, SICHERUNGS_ORDNER_NAME
 from dv_remux.sprache import t, _bereinige_log
 
 
@@ -168,8 +168,8 @@ def verschiebe_oder_loesche_mkv(mkv_pfad: Path, original_behalten: bool,
             ziel_ordner = old_mkv_global_pfad
             ziel_label  = str(old_mkv_global_pfad / mkv_pfad.name)
         else:
-            ziel_ordner = mkv_pfad.parent / "old MKV"
-            ziel_label  = f"old MKV/{mkv_pfad.name}"
+            ziel_ordner = mkv_pfad.parent / SICHERUNGS_ORDNER_NAME
+            ziel_label  = f"{SICHERUNGS_ORDNER_NAME}/{mkv_pfad.name}"
         ziel_pfad = ziel_ordner / mkv_pfad.name
         if simulation:
             log_func("SIM", t("mkvmove.sim_move", ziel=ziel_label))

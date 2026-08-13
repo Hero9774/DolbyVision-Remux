@@ -50,11 +50,13 @@ def ermittle_video_codec(ffprobe: Path, mkv_pfad: Path):
 def ermittle_video_geometrie(ffprobe: Path, pfad: Path) -> dict:
     """Codec, Auflösung und Pixel-Seitenverhältnis des Haupt-Videostreams.
 
-    Gibt {'codec', 'breite', 'hoehe', 'sar': (z, n)} zurück (leeres dict bei
-    Fehler). Wird für die Anamorph-Korrektur gebraucht: Quellen mit SAR ≠ 1:1
+    Gibt {'codec', 'breite', 'hoehe', 'sar': (z, n), 'fps'} zurück (leeres dict
+    bei Fehler). Wird für die Anamorph-Korrektur gebraucht: Quellen mit SAR ≠ 1:1
     (z. B. 3840x2080 mit SAR 481:480) landen sonst als anamorphe MP4 im
     Container, und Jellyfin verweigert dafür die direkte Wiedergabe
     ("anamorphic video is not supported").
+    'fps' stammt aus r_frame_rate und wird für die DV-Level-Berechnung der
+    dvvC/dvcC-Box gebraucht (4K/50p und 4K/60p brauchen Level 8 bzw. 9).
     """
     befehl = [
         str(ffprobe), "-v", "quiet", "-print_format", "json",
@@ -77,11 +79,22 @@ def ermittle_video_geometrie(ffprobe: Path, pfad: Path) -> dict:
                     sar = (z, n)
             except ValueError:
                 pass
+        fps = 0.0
+        roh_fps = s.get("r_frame_rate") or ""
+        if "/" in roh_fps:
+            try:
+                z, n = (int(x) for x in roh_fps.split("/"))
+                if n > 0:
+                    fps = z / n
+            except ValueError:
+                pass
+
         return {
             "codec":  s.get("codec_name"),
             "breite": int(s.get("width") or 0),
             "hoehe":  int(s.get("height") or 0),
             "sar":    sar,
+            "fps":    fps,
         }
     except Exception:
         return {}

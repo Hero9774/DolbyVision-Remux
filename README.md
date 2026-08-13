@@ -111,7 +111,7 @@ All settings are saved automatically to `config/dv_remux_config.json` on exit.
 
 In the **"ffmpeg folder"** field, enter the path to the `bin/` directory of your ffmpeg installation, or select it via the folder icon.
 
-Example: `C:/Program Files/FFMPG/ffmpeg-8.1-full_build/bin`
+Example: `C:/Program Files/FFMPG/ffmpeg-9.0-full_build/bin`
 
 The GUI indicates with green checkmarks whether `ffmpeg` and `ffprobe` were found:
 
@@ -284,7 +284,7 @@ On exit, `config/dv_remux_config.json` is saved automatically (the `config/` fol
 
 ```json
 {
-  "ffbin":             "C:/Program Files/FFMPG/ffmpeg-8.1-full_build/bin",
+  "ffbin":             "C:/Program Files/FFMPG/ffmpeg-9.0-full_build/bin",
   "root":              "Y:/Shared Movies",
   "behalten":          true,
   "subs":              true,
@@ -436,6 +436,20 @@ When errors occur, it is always worth checking the log under `logs/`.
 ---
 
 ## Changelog
+
+### v5.11.0
+
+- **The Movies mode handles flat libraries.** It now also processes MKV files sitting directly in the root folder, alongside the classic one-subfolder-per-movie layout. Before this, a flat folder produced exactly one hit: the mode only iterated subfolders, and in a flat library the sole subfolder is usually the backup folder — so that got processed instead of the movies next to it. For a flat entry the NFO is expected as `<movie>.nfo` beside the MKV, since a shared `movie.nfo` in the root would describe the wrong film.
+- **The backup folder is excluded from scans** in both Movies and Series mode — `old MKV` by name, plus the configured global backup path. Without this, already-backed-up originals were picked up again on the next run and the output landed inside the backup folder. Pointing the root directly at that folder still works; only subfolders of the scanned root are skipped.
+
+### v5.10.0
+
+- **Dolby Vision Profile 7 is now converted to Profile 8.1.** Dual-layer sources — the usual shape of a UHD Blu-ray rip — interleave an enhancement layer into the base layer as UNSPEC63 NAL units, with the RPU as UNSPEC62. MP4 players can use neither, so until now that layer was carried into the MP4 as dead weight. `dovi_tool -m 2 convert --discard` drops it and rewrites the RPU as single-layer 8.1.
+  Unlike Profile 5, this conversion is honest rather than a relabel: a Profile 7 base layer already *is* BT.2020/PQ, so a Profile 8.1 record describes the file correctly. The result is muxed as `hvc1` carrying a `dvvC` box, which is what the Dolby ISOBMFF specification asks for on a cross-compatible profile.
+  Without `dovi_tool` in `tools/`, the file is remuxed unchanged and the log states what was skipped and why.
+- **`tools/dv_profil_scan.py`** — standalone read-only script that walks a library and reports which Dolby Vision profiles actually occur, listing every Profile 7 file it finds. Optional CSV export.
+- `ermittle_video_geometrie()` now also returns the frame rate. The DV level written into the configuration box was previously computed against an assumed 24 fps, which is wrong for 4K/50p and 4K/60p.
+
 
 ### v5.9.2
 

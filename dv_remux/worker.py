@@ -5,7 +5,8 @@ import shutil
 from datetime import datetime
 from pathlib import Path
 
-from dv_remux.konstanten import VERSION, TEXT_CODECS
+from dv_remux.konstanten import (VERSION, DOVI_TOOL, TEXT_CODECS,
+                                 SICHERUNGS_ORDNER_NAME)
 from dv_remux.sprache import t, _bereinige_log
 from dv_remux.mkv_analyse import (
     finde_mkv, lese_hdrtype_aus_nfo, ermittle_hdrtype_aus_mkv,
@@ -17,9 +18,51 @@ from dv_remux.dateioperationen import (
     verschiebe_oder_loesche_mkv,
 )
 from dv_remux.pipeline import (
-    remux_zu_mp4, extrahiere_untertitel,
+    konvertiere_dv_p7_zu_p8, remux_zu_mp4, extrahiere_untertitel,
     aktualisiere_nfo, rollback_session, schreibe_log_datei,
 )
+
+
+def _ist_sicherungsordner(ordner: Path, old_mkv_global_pfad: Path = None) -> bool:
+    """
+    True, wenn dieser Unterordner der Sicherungsordner für Original-MKVs ist.
+
+    Sonst würden bereits gesicherte Originale beim nächsten Lauf wieder
+    eingesammelt und das Ergebnis landete mitten im Backup. Geprüft wird der
+    Standardname und – falls gesetzt – der konfigurierte globale Sicherungspfad.
+    Der gescannte Root selbst ist nie betroffen; wer den Sicherungsordner
+    absichtlich verarbeiten will, wählt ihn einfach direkt als Root.
+    """
+    if ordner.name == SICHERUNGS_ORDNER_NAME:
+        return True
+    if old_mkv_global_pfad:
+        try:
+            return ordner.resolve() == Path(old_mkv_global_pfad).resolve()
+        except OSError:
+            pass
+    return False
+
+
+def _sammle_filme(root: Path, old_mkv_global_pfad: Path = None) -> list:
+    """
+    Filme im Filme-Modus einsammeln. Zwei Ablagearten, beide erlaubt:
+
+      Root/Film A (2023)/Film A.mkv   – ein Unterordner je Film (tinyMediaManager)
+      Root/Film A (2023).mkv          – alle Filme flach im Root
+
+    Rückgabe: Liste aus (anzeige, mkv_pfad oder None, ordner). mkv_pfad ist
+    None, wenn ein Unterordner gar keine MKV enthält – der Aufrufer meldet das
+    als übersprungen.
+    """
+    eintraege = []
+    for unterordner in sorted(p for p in root.iterdir() if p.is_dir()):
+        if _ist_sicherungsordner(unterordner, old_mkv_global_pfad):
+            continue
+        eintraege.append((unterordner.name, finde_mkv(unterordner), unterordner))
+    # Lose MKVs direkt im Root: hier ist der Root zugleich der Filmordner.
+    for mkv in sorted(root.glob("*.mkv")):
+        eintraege.append((mkv.stem, mkv, root))
+    return eintraege
 
 
 def _zusammenfassung(log, stats: dict, simulation: bool, suffix: str) -> None:
@@ -122,7 +165,9 @@ def _verarbeite_serien_impl(
     # Trickplay-Ordner auf allen Ebenen ignorieren
     # (Jellyfin: "trickplay" oder ".trickplay" als Ordnername)
     def ist_kein_trickplay(p: Path) -> bool:
-        return p.is_dir() and "trickplay" not in p.name.lower()
+        return (p.is_dir()
+                and "trickplay" not in p.name.lower()
+                and not _ist_sicherungsordner(p, old_mkv_global_pfad))
 
     # Wenn root selbst MKV-Dateien enthält → Einzelserie direkt im Root-Ordner.
     # Etwaige Unterordner werden dann als Staffeln behandelt (siehe unten).
@@ -188,16 +233,27 @@ def _verarbeite_serien_impl(
                 stats["gefunden"] += 1
                 log("INFO", t("worker.serien.dv_found", name=mkv_pfad.name))
 
-                # DV-Profil-Prüfung: Profil 5 (ICtCp) wird bewusst NICHT
-                # konvertiert, sondern nativ als Profil 5 durchgereicht.
-                ist_p5 = False
+                # DV-Profil prüfen. Zwei Sonderfälle, aus unterschiedlichem Grund:
+                #   Profil 5 – Basislayer ist IPT-PQ-C2, also kein HDR10. Wird bewusst
+                #              NICHT konvertiert, sondern nativ durchgereicht (siehe v5.9.2).
+                #   Profil 7 – Dual-Layer. Basislayer ist echtes HDR10, der Enhancement-
+                #              Layer ist für MP4-Player wertlos. dovi_tool wirft ihn weg und
+                #              schreibt die RPU als 8.1 – das beschreibt die Datei korrekt.
+                ist_p5 = ist_p7 = False
                 dv_profil, farb_matrix = ermittle_dv_profil(ffprobe, mkv_pfad)
                 _ictcp = farb_matrix and any(kw in str(farb_matrix).lower()
-                                    for kw in ("ictcp", "ipt-pq", "ipt_pq"))
+                                             for kw in ("ictcp", "ipt-pq", "ipt_pq"))
                 if dv_profil == 5 or _ictcp:
                     ist_p5 = True
                     log("WARN", "  " + t("worker.p5_detected_nativ", profil=dv_profil or "?"))
                     log("INFO", "      " + t("worker.p5_nativ_hinweis"))
+                elif dv_profil == 7:
+                    if DOVI_TOOL.exists():
+                        ist_p7 = True
+                        log("WARN", "  " + t("worker.p7_detected_converting", profil=dv_profil))
+                    else:
+                        log("WARN", "  " + t("worker.p7_detected_no_tool", profil=dv_profil))
+                        log("INFO", "      " + t("worker.p5_tool_hint"))
 
                 # Untertitel-Streams ermitteln (vor Remux)
                 streams = []
@@ -259,18 +315,27 @@ def _verarbeite_serien_impl(
                             mkv_verschoben = True
 
                         task_q.put({"schritt": t("worker.step_remux_running"), "sub_prog": None})
-                        remux_ok = remux_zu_mp4(
-                            ffmpeg, arbeits_mkv, arbeits_mp4,
-                            log_q, task_q, simulation, log_zeilen,
-                            stopp_event=stopp_event, text_sub_indices=text_sub_indices,
-                            ffprobe_pfad=ffprobe, kein_faststart=True,
-                            dts_zu_eac3=dts_zu_eac3,
-                            dv_profil=5 if ist_p5 else None)
-                        if remux_ok:
-                            nachbearbeite_dv_mp4(
-                                arbeits_mp4, log_q, log_zeilen, simulation,
-                                dv_profil=5 if ist_p5 else 8,
-                                compat_id=0 if ist_p5 else 1)
+                        if ist_p7:
+                            # Dual-Layer: EL verwerfen und RPU auf 8.1 umschreiben. Die Funktion
+                            # baut die MP4 selbst zusammen und setzt die dvvC-Box – deshalb hier
+                            # kein remux_zu_mp4/nachbearbeite_dv_mp4.
+                            remux_ok = konvertiere_dv_p7_zu_p8(
+                                ffmpeg, DOVI_TOOL, ffprobe, arbeits_mkv, arbeits_mp4,
+                                log_q, task_q, simulation, log_zeilen,
+                                stopp_event=stopp_event, dts_zu_eac3=dts_zu_eac3)
+                        else:
+                            remux_ok = remux_zu_mp4(
+                                ffmpeg, arbeits_mkv, arbeits_mp4,
+                                log_q, task_q, simulation, log_zeilen,
+                                stopp_event=stopp_event, text_sub_indices=text_sub_indices,
+                                ffprobe_pfad=ffprobe, kein_faststart=True,
+                                dts_zu_eac3=dts_zu_eac3,
+                                dv_profil=5 if ist_p5 else None)
+                            if remux_ok:
+                                nachbearbeite_dv_mp4(
+                                    arbeits_mp4, log_q, log_zeilen, simulation,
+                                    dv_profil=5 if ist_p5 else 8,
+                                    compat_id=0 if ist_p5 else 1)
 
                         erfolg = remux_ok
                         if remux_ok and lokal_aktiv:
@@ -395,21 +460,20 @@ def _verarbeite_sammlung_impl(
     log("HEAD", t("worker.header_root", root=root))
     log("HEAD", f"{'='*55}")
 
-    ordner_liste = sorted([p for p in root.iterdir() if p.is_dir()])
-    gesamt   = len(ordner_liste)
+    eintraege = _sammle_filme(root, old_mkv_global_pfad)
+    gesamt   = len(eintraege)
     undo_log = []
 
-    for i, ordner in enumerate(ordner_liste):
+    for i, (anzeige, mkv_pfad, ordner) in enumerate(eintraege):
         if stopp_event and stopp_event.is_set():
             log("WARN", t("worker.user_abort"))
             break
 
         fort_q.put(int(i / gesamt * 100) if gesamt else 0)
-        task_q.put({"film": ordner.name, "schritt": t("worker.step_finding_mkv"), "sub_prog": None})
-        log("FOLDER", t("worker.folder_movie", name=ordner.name))
+        task_q.put({"film": anzeige, "schritt": t("worker.step_finding_mkv"), "sub_prog": None})
+        log("FOLDER", t("worker.folder_movie", name=anzeige))
 
-        # 1. MKV-Datei suchen
-        mkv_pfad = finde_mkv(ordner)
+        # 1. Unterordner ohne MKV überspringen (bei losen Root-MKVs nie der Fall)
         if mkv_pfad is None:
             log("SKIP", t("worker.sammlung.no_mkv"))
             stats["uebersprungen"] += 1
@@ -418,7 +482,11 @@ def _verarbeite_sammlung_impl(
 
         # 2. HDR-Typ ermitteln (im Sim-Modus aus NFO, sonst direkt aus MKV)
         task_q.put({"schritt": t("worker.step_hdr_detect"), "sub_prog": None})
-        nfo_pfad_sim = ordner / "movie.nfo"
+        # Ordnerablage: movie.nfo im Filmordner. Flache Ablage: <Film>.nfo
+        # neben der MKV – eine gemeinsame movie.nfo im Root wäre die des
+        # falschen Films.
+        nfo_pfad_sim = (ordner / "movie.nfo" if ordner != root
+                        else mkv_pfad.with_suffix(".nfo"))
         hdrtype = lese_hdrtype_aus_nfo(nfo_pfad_sim) if nfo_pfad_sim.exists() else None
         if hdrtype:
             key = "worker.hdr_type_nfo_sim" if simulation else "worker.hdr_type_nfo"
@@ -435,19 +503,30 @@ def _verarbeite_sammlung_impl(
             continue
 
         stats["gefunden"] += 1
-        nfo_pfad = ordner / "movie.nfo"
+        nfo_pfad = nfo_pfad_sim
         mp4_pfad = mkv_pfad.with_suffix(".mp4")
 
-        # DV-Profil-Prüfung: Profil 5 (ICtCp) wird bewusst NICHT konvertiert,
-        # sondern nativ als Profil 5 durchgereicht.
-        ist_p5 = False
+        # DV-Profil prüfen. Zwei Sonderfälle, aus unterschiedlichem Grund:
+        #   Profil 5 – Basislayer ist IPT-PQ-C2, also kein HDR10. Wird bewusst
+        #              NICHT konvertiert, sondern nativ durchgereicht (siehe v5.9.2).
+        #   Profil 7 – Dual-Layer. Basislayer ist echtes HDR10, der Enhancement-
+        #              Layer ist für MP4-Player wertlos. dovi_tool wirft ihn weg und
+        #              schreibt die RPU als 8.1 – das beschreibt die Datei korrekt.
+        ist_p5 = ist_p7 = False
         dv_profil, farb_matrix = ermittle_dv_profil(ffprobe, mkv_pfad)
         _ictcp = farb_matrix and any(kw in str(farb_matrix).lower()
-                                    for kw in ("ictcp", "ipt-pq", "ipt_pq"))
+                                     for kw in ("ictcp", "ipt-pq", "ipt_pq"))
         if dv_profil == 5 or _ictcp:
             ist_p5 = True
             log("WARN", t("worker.p5_detected_nativ", profil=dv_profil or "?"))
             log("INFO", t("worker.p5_nativ_hinweis"))
+        elif dv_profil == 7:
+            if DOVI_TOOL.exists():
+                ist_p7 = True
+                log("WARN", t("worker.p7_detected_converting", profil=dv_profil))
+            else:
+                log("WARN", t("worker.p7_detected_no_tool", profil=dv_profil))
+                log("INFO", t("worker.p5_tool_hint"))
 
         # 3. Untertitel-Streams ermitteln (vor Remux, für Einbettung + SRT)
         streams = []
@@ -511,19 +590,27 @@ def _verarbeite_sammlung_impl(
                 # 6. Remux – Profil 5 läuft durch denselben Pfad, nur mit
                 #    abweichender DV-Signalisierung (dvh1/dvcC, compat_id 0)
                 task_q.put({"schritt": t("worker.step_remux_running"), "sub_prog": None})
-                remux_ok = remux_zu_mp4(
-                    ffmpeg, arbeits_mkv, arbeits_mp4,
-                    log_q, task_q, simulation, log_zeilen,
-                    stopp_event=stopp_event, text_sub_indices=text_sub_indices,
-                    ffprobe_pfad=ffprobe, kein_faststart=True,
-                    dts_zu_eac3=dts_zu_eac3,
-                    dv_profil=5 if ist_p5 else None
-                )
-                if remux_ok:
-                    nachbearbeite_dv_mp4(
-                        arbeits_mp4, log_q, log_zeilen, simulation,
-                        dv_profil=5 if ist_p5 else 8,
-                        compat_id=0 if ist_p5 else 1)
+                if ist_p7:
+                    # Dual-Layer: EL verwerfen und RPU auf 8.1 umschreiben. Die Funktion
+                    # baut die MP4 selbst zusammen und setzt die dvvC-Box – deshalb hier
+                    # kein remux_zu_mp4/nachbearbeite_dv_mp4.
+                    remux_ok = konvertiere_dv_p7_zu_p8(
+                        ffmpeg, DOVI_TOOL, ffprobe, arbeits_mkv, arbeits_mp4,
+                        log_q, task_q, simulation, log_zeilen,
+                        stopp_event=stopp_event, dts_zu_eac3=dts_zu_eac3)
+                else:
+                    remux_ok = remux_zu_mp4(
+                        ffmpeg, arbeits_mkv, arbeits_mp4,
+                        log_q, task_q, simulation, log_zeilen,
+                        stopp_event=stopp_event, text_sub_indices=text_sub_indices,
+                        ffprobe_pfad=ffprobe, kein_faststart=True,
+                        dts_zu_eac3=dts_zu_eac3,
+                        dv_profil=5 if ist_p5 else None)
+                    if remux_ok:
+                        nachbearbeite_dv_mp4(
+                            arbeits_mp4, log_q, log_zeilen, simulation,
+                            dv_profil=5 if ist_p5 else 8,
+                            compat_id=0 if ist_p5 else 1)
 
                 erfolg = remux_ok
                 if remux_ok and lokal_aktiv:
@@ -687,16 +774,27 @@ def _verarbeite_einzelordner_impl(
     stats["gefunden"] += 1
     mp4_pfad = mkv_pfad.with_suffix(".mp4")
 
-    # DV-Profil-Prüfung: Profil 5 (ICtCp) wird bewusst NICHT konvertiert,
-    # sondern nativ als Profil 5 durchgereicht.
-    ist_p5 = False
+    # DV-Profil prüfen. Zwei Sonderfälle, aus unterschiedlichem Grund:
+    #   Profil 5 – Basislayer ist IPT-PQ-C2, also kein HDR10. Wird bewusst
+    #              NICHT konvertiert, sondern nativ durchgereicht (siehe v5.9.2).
+    #   Profil 7 – Dual-Layer. Basislayer ist echtes HDR10, der Enhancement-
+    #              Layer ist für MP4-Player wertlos. dovi_tool wirft ihn weg und
+    #              schreibt die RPU als 8.1 – das beschreibt die Datei korrekt.
+    ist_p5 = ist_p7 = False
     dv_profil, farb_matrix = ermittle_dv_profil(ffprobe, mkv_pfad)
     _ictcp = farb_matrix and any(kw in str(farb_matrix).lower()
-                                    for kw in ("ictcp", "ipt-pq", "ipt_pq"))
+                                 for kw in ("ictcp", "ipt-pq", "ipt_pq"))
     if dv_profil == 5 or _ictcp:
         ist_p5 = True
         log("WARN", t("worker.p5_detected_nativ", profil=dv_profil or "?"))
         log("INFO", t("worker.p5_nativ_hinweis"))
+    elif dv_profil == 7:
+        if DOVI_TOOL.exists():
+            ist_p7 = True
+            log("WARN", t("worker.p7_detected_converting", profil=dv_profil))
+        else:
+            log("WARN", t("worker.p7_detected_no_tool", profil=dv_profil))
+            log("INFO", t("worker.p5_tool_hint"))
 
     # Untertitel-Streams ermitteln
     streams = []
@@ -762,18 +860,27 @@ def _verarbeite_einzelordner_impl(
                 mkv_verschoben = True
 
             task_q.put({"schritt": t("worker.step_remux_running"), "sub_prog": None})
-            remux_ok = remux_zu_mp4(
-                ffmpeg, arbeits_mkv, arbeits_mp4,
-                log_q, task_q, simulation, log_zeilen,
-                stopp_event=stopp_event, text_sub_indices=text_sub_indices,
-                ffprobe_pfad=ffprobe, kein_faststart=True,
-                dts_zu_eac3=dts_zu_eac3,
-                dv_profil=5 if ist_p5 else None)
-            if remux_ok:
-                nachbearbeite_dv_mp4(
-                    arbeits_mp4, log_q, log_zeilen, simulation,
-                    dv_profil=5 if ist_p5 else 8,
-                    compat_id=0 if ist_p5 else 1)
+            if ist_p7:
+                # Dual-Layer: EL verwerfen und RPU auf 8.1 umschreiben. Die Funktion
+                # baut die MP4 selbst zusammen und setzt die dvvC-Box – deshalb hier
+                # kein remux_zu_mp4/nachbearbeite_dv_mp4.
+                remux_ok = konvertiere_dv_p7_zu_p8(
+                    ffmpeg, DOVI_TOOL, ffprobe, arbeits_mkv, arbeits_mp4,
+                    log_q, task_q, simulation, log_zeilen,
+                    stopp_event=stopp_event, dts_zu_eac3=dts_zu_eac3)
+            else:
+                remux_ok = remux_zu_mp4(
+                    ffmpeg, arbeits_mkv, arbeits_mp4,
+                    log_q, task_q, simulation, log_zeilen,
+                    stopp_event=stopp_event, text_sub_indices=text_sub_indices,
+                    ffprobe_pfad=ffprobe, kein_faststart=True,
+                    dts_zu_eac3=dts_zu_eac3,
+                    dv_profil=5 if ist_p5 else None)
+                if remux_ok:
+                    nachbearbeite_dv_mp4(
+                        arbeits_mp4, log_q, log_zeilen, simulation,
+                        dv_profil=5 if ist_p5 else 8,
+                        compat_id=0 if ist_p5 else 1)
 
             erfolg = remux_ok
             if remux_ok and lokal_aktiv:
