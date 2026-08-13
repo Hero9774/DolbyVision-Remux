@@ -1,0 +1,4 @@
+﻿NR;MACHEN;AKTION;SPART_GB;GROESSE_GB;NEU_GB;VIDEO_MBIT;ZIEL_MBIT;AUFLOESUNG;HDR;CODEC;TONSPUREN;BEHALTE;WARNUNG;DATEI
+1;ja;ton+video;37,31;52,16;14,85;75,6;22,0;2160p;HDR10;hevc;3;de/dts->eac3, en/truehd->eac3;HDR10 - nach dem Kodieren Bild pruefen;Beispielfilm A (2025)\Beispielfilm A (2025) 2160p DTSHD-MA.mkv
+2;ja;ton;8,12;61,40;53,28;58,2;22,0;2160p;DolbyVision;hevc;4;de/truehd->eac3, en/eac3;Dolby Vision geht beim Kodieren verloren;Beispielfilm B (2024)\Beispielfilm B (2024) 2160p TrueHD.mkv
+3;nein;ton;0,21;7,90;7,69;9,8;9,0;1080p;SDR;h264;2;de/ac3, en/aac;;Beispielfilm C (2019)\Beispielfilm C (2019) 1080p AC3.mkv
