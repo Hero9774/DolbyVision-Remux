@@ -104,6 +104,8 @@ class App(tk.Tk):
         self.var_min_ersparnis = tk.StringVar(value=str(cfg.get("min_ersparnis", "300")))
         self.var_filter    = tk.StringVar(value=cfg.get("filter", ""))
         self.var_limit     = tk.StringVar(value=str(cfg.get("limit", "0")))
+        self.var_arbeit    = tk.StringVar(value=cfg.get("arbeitsordner", r"E:\temp"))
+        self.var_arbeit_an = tk.BooleanVar(value=cfg.get("arbeitsordner_an", False))
         self.var_hwaccel   = tk.BooleanVar(value=cfg.get("hwaccel", False))
         self.var_testlauf  = tk.BooleanVar(value=cfg.get("testlauf", False))
         self.var_autoscroll = tk.BooleanVar(value=True)
@@ -251,9 +253,27 @@ class App(tk.Tk):
         ttk.Button(sich, text="📂", style="Browse.TButton",
                    command=waehle_sicherung, width=4).grid(row=0, column=2)
 
+        # Arbeitsordner: Checkbox + Pfad. An = jeder Film wird zuerst dorthin
+        # kopiert und lokal bearbeitet, damit der Server frei bleibt.
+        arb = ttk.Frame(panel, style="Panel.TFrame")
+        arb.grid(row=3, column=0, columnspan=3, sticky="ew", padx=12, pady=(6, 0))
+        arb.columnconfigure(1, weight=1)
+        ttk.Checkbutton(arb, text="Lokal arbeiten, Server entlasten →",
+                        variable=self.var_arbeit_an).grid(row=0, column=0, padx=(0, 8))
+        ttk.Entry(arb, textvariable=self.var_arbeit).grid(
+            row=0, column=1, sticky="ew", padx=(0, 6), ipady=4)
+        def waehle_arbeit():
+            p = filedialog.askdirectory(title="Arbeitsordner",
+                                        initialdir=self.var_arbeit.get() or "/")
+            if p:
+                self.var_arbeit.set(p)
+                self.var_arbeit_an.set(True)
+        ttk.Button(arb, text="📂", style="Browse.TButton",
+                   command=waehle_arbeit, width=4).grid(row=0, column=2)
+
         # Options-Zeile 1: Encoder, Stufe, hwaccel, Testlauf
         opt1 = ttk.Frame(panel, style="Panel.TFrame")
-        opt1.grid(row=3, column=0, columnspan=3, sticky="w", padx=12, pady=(10, 0))
+        opt1.grid(row=4, column=0, columnspan=3, sticky="w", padx=12, pady=(10, 0))
         ttk.Label(opt1, text="Encoder", style="Muted.TLabel").pack(side="left", padx=(0, 6))
         ttk.Combobox(opt1, textvariable=self.var_encoder, values=ENCODER_WERTE,
                      state="readonly", width=10, font=("Consolas", 9)).pack(side="left")
@@ -267,7 +287,7 @@ class App(tk.Tk):
 
         # Options-Zeile 2: ab-Größe, min-Ersparnis, Filter, Limit
         opt2 = ttk.Frame(panel, style="Panel.TFrame")
-        opt2.grid(row=4, column=0, columnspan=3, sticky="w", padx=12, pady=(6, 10))
+        opt2.grid(row=5, column=0, columnspan=3, sticky="w", padx=12, pady=(6, 10))
         ttk.Label(opt2, text="ab Größe (GB)", style="Muted.TLabel").pack(side="left", padx=(0, 6))
         ttk.Entry(opt2, textvariable=self.var_ab_groesse, width=6).pack(side="left", ipady=3)
         ttk.Label(opt2, text="   min. Ersparnis (MB)", style="Muted.TLabel").pack(side="left", padx=(0, 6))
@@ -576,6 +596,8 @@ class App(tk.Tk):
             befehl += ["--limit", limit]
         if self.var_hwaccel.get():
             befehl.append("--hwaccel")
+        if self.var_arbeit_an.get() and self.var_arbeit.get().strip():
+            befehl += ["--arbeitsordner", self.var_arbeit.get().strip()]
 
         if modus == "ausfuehren":
             befehl.append("--run")
@@ -736,6 +758,8 @@ class App(tk.Tk):
             "min_ersparnis": self.var_min_ersparnis.get(),
             "filter":        self.var_filter.get(),
             "limit":         self.var_limit.get(),
+            "arbeitsordner":    self.var_arbeit.get(),
+            "arbeitsordner_an": self.var_arbeit_an.get(),
             "hwaccel":       self.var_hwaccel.get(),
             "testlauf":      self.var_testlauf.get(),
         }

@@ -47,7 +47,18 @@ Weitere nuetzliche Aufrufe:
 
       python filme_verkleinern.py --stufe 1        # nur Ton planen
       python filme_verkleinern.py --run --limit 3  # nur die ersten 3 machen
+      python filme_verkleinern.py --run --filter Covenant   # nur diesen Film
       python filme_verkleinern.py --run --testlauf # zeigt nur die Befehle an
+
+  Wenn der Server nebenbei anderes zu tun hat, laesst sich lokal arbeiten:
+
+      python filme_verkleinern.py --run --arbeitsordner E:\temp
+
+  Dann wird jeder Film einmal dorthin kopiert, dort encodet und gemergt, und
+  nur das fertige Ergebnis wandert zurueck auf den Server. Das Original wird
+  dabei ausschliesslich gelesen. Ist im Arbeitsordner zu wenig Platz oder
+  scheitert das Kopieren, arbeitet der Lauf einfach wie sonst direkt auf dem
+  Server weiter. Ohne diesen Schalter aendert sich nichts.
 
 Voraussetzung: ffmpeg und ffprobe muessen installiert und im PATH sein.
 
@@ -71,6 +82,32 @@ ERKENNTNISSE (empirisch verifiziert, Aug 2026, ffmpeg 9.0 / AMD hevc_amf):
     erhalten. HDR10+-Dynamikdaten und Dolby-Vision-RPU ueberleben einen
     Re-Encode dagegen NICHT - DV-Quellen werden deshalb automatisch auf
     "ton" (reines Copy) zurueckgestuft.
+  * mkvmerge-Statistik-Tags (BPS, NUMBER_OF_BYTES, _STATISTICS_*) wandern per
+    "-map_metadata 0" mit und beschreiben nach dem Neukodieren die falsche
+    Datei - an Covenant standen 35 Mbit und 32 GB in einer 22-Mbit-Datei von
+    20 GB. leere_statistik_tags() loescht sie fuer die Spuren, die wirklich
+    neu kodiert werden (Video und die nach E-AC3 gewandelten Tonspuren);
+    kopierte Spuren behalten ihre korrekten Werte, die Sprache bleibt immer.
+  * Der Untertitel-Merge liest das Original komplett und schreibt die neue
+    Datei parallel; an Covenant (40 GB) waren das rund 69 MB/s gleichzeitig
+    lesend und schreibend, also plausibel am Gigabit-Limit. Der Encode selbst
+    las nur ~20 MB/s und haengt an der Grafikkarte, nicht am Netz. Wer also
+    --arbeitsordner nutzt, beschleunigt vor allem den Merge-Durchgang.
+  * 2160p-Ziel steht seit Aug 2026 auf 22 statt 28 Mbit. Der alte Wert war
+    eine Vorsichtsmassnahme gegen Banding in dunklen HDR-Gradienten; an
+    drei Filmen mit verlustfreier Referenz nachgemessen (Flight Risk,
+    Insidious - The Red Door, Alien Covenant) trat an keiner Stufe bis
+    hinunter zu 12 Mbit sichtbares Banding auf - auch nicht am
+    Planeten-Terminator oder im Sternenfeld. Verloren geht Filmkorn, nicht
+    Gradientenqualitaet. Kosten des Schritts 28 -> 22/23 Mbit: 0,17 bis 0,8
+    VMAF-Punkte bei rund 20 Prozent weniger Groesse. Untergrenze ist etwa
+    20 Mbit: bei 16 Mbit bricht der VMAF-Minimalwert ein (85,7 -> 76,9),
+    einzelne Frames fallen dann zusammen.
+  * -preanalysis und -usage high_quality scheitern bei hevc_amf mit
+    "-pix_fmt p010le" IMMER ("encoder->Init() failed with error 4", 0 Bytes).
+    In 8 Bit laufen sie, bringen dort aber messbar nichts (<= 0,02 VMAF).
+    -vbaq laeuft in 10 Bit, war aber in jedem Test minimal schlechter.
+    Also: Finger weg von allen dreien.
   * AC-4 ist in ffmpeg 9.0 nur eine Codec-ID, kein Codec: "-codecs" zeigt
     "..A.L. ac4" mit leeren Decode- UND Encode-Feldern, "-h encoder=ac4"
     antwortet "no encoders available". Es gibt keine freie AC-4-Bibliothek
@@ -114,8 +151,9 @@ ENCODER = "hevc_amf"
 # Ziel-Bitrate fuer Video, je nach Bildhoehe (in Bit pro Sekunde).
 # Kleiner = kleinere Datei, aber schlechteres Bild.
 ZIEL_BITRATE = {
-    2000: 28_000_000,   # 4K / 2160p (28 statt 22 Mbit: bei dunklen HDR-Gradienten
-                        #             neigt hevc_amf sonst zu Banding)
+    2000: 22_000_000,   # 4K / 2160p (vorher 28 Mbit wegen befuerchtetem Banding
+                        #             in dunklen HDR-Gradienten; an drei Filmen
+                        #             gemessen und widerlegt - siehe Docstring)
     1400: 14_000_000,   # 1440p
      900:  9_000_000,   # 1080p
      600:  5_000_000,   # 720p
@@ -133,6 +171,15 @@ MIN_ERSPARNIS_MB = 300
 # Nur Dateien ab dieser Groesse (in GB) werden mit MACHEN=ja vorgeschlagen.
 # 0 bedeutet: keine Untergrenze. Ueber die Kommandozeile: --ab-groesse 16
 MIN_GROESSE_GB = 0
+
+
+# Arbeitsordner fuer die lokale Verarbeitung. Leer = alles direkt auf dem
+# Server. Ist hier ein Pfad eingetragen (oder --arbeitsordner gesetzt), wird
+# die Quelle einmal dorthin kopiert und alles Weitere passiert auf der
+# lokalen Platte - sinnvoll, wenn der Server nebenbei anderes zu tun hat.
+# Das Original wird nur GELESEN, es kann also nichts verlorengehen.
+ARBEITSORDNER = ""
+ARBEITS_UNTERORDNER = "filme_verkleinern"
 
 # Bitrate fuer umgewandelte verlustfreie Tonspuren, je nach Kanalzahl.
 EAC3_BITRATE = {1: 128_000, 2: 256_000, 3: 384_000,
@@ -489,6 +536,7 @@ def baue_befehl(quelle, ziel, daten, hwaccel=False):
                        "-color_primaries", "bt2020",
                        "-color_trc", "arib-std-b67",
                        "-colorspace", "bt2020nc"]
+        befehl += leere_statistik_tags("v:0")
 
     # --- Ton ---
     for position, (stream, modus) in enumerate(daten["gewaehlt"]):
@@ -501,9 +549,29 @@ def baue_befehl(quelle, ziel, daten, hwaccel=False):
             sprache = (sprache_von(stream) or "??").upper()
             layout = "5.1" if min(kanaele, 6) >= 6 else "2.0"
             befehl += [f"-metadata:s:a:{position}", f"title={sprache} EAC3 {layout}"]
+            befehl += leere_statistik_tags(f"a:{position}")
 
     befehl.append(str(ziel))
     return befehl
+
+
+# mkvmerge schreibt in jede Spur Statistik-Tags. Beim Neukodieren beschreiben
+# die den alten Zustand, wandern aber per "-map_metadata 0" mit: im Ergebnis
+# stand dann BPS=35 Mbit und NUMBER_OF_BYTES=32 GB, obwohl die Datei 22 Mbit
+# und 20 GB hat. Ein leerer Wert loescht ein Tag. Nur die Spuren, die wirklich
+# neu kodiert werden, sind betroffen - kopierte Spuren behalten ihre richtigen
+# Werte, und die Sprache bleibt in jedem Fall erhalten.
+STATISTIK_TAGS = ("BPS", "DURATION", "NUMBER_OF_FRAMES", "NUMBER_OF_BYTES",
+                  "SOURCE_ID", "_STATISTICS_WRITING_APP",
+                  "_STATISTICS_WRITING_DATE_UTC", "_STATISTICS_TAGS")
+
+
+def leere_statistik_tags(spur):
+    """ffmpeg-Argumente, die die Statistik-Tags einer Spur loeschen."""
+    argumente = []
+    for tag in STATISTIK_TAGS:
+        argumente += [f"-metadata:s:{spur}", f"{tag}="]
+    return argumente
 
 
 # Text-Untertitel, die Matroska nicht aufnehmen kann - werden nach SRT gewandelt
@@ -649,6 +717,42 @@ def planen(args, quelle_wurzel):
 # Schritt 2: ausfuehren
 # ---------------------------------------------------------------------------
 
+def kopiere_mit_fortschritt(quelle: Path, ziel: Path) -> bool:
+    """
+    Kopiert eine grosse Datei und zeigt dabei den Fortschritt an. Rueckgabe:
+    True, wenn die Kopie vollstaendig ist. Bei jedem Fehler wird die
+    angefangene Kopie geloescht - eine halbe Datei waere schlimmer als keine.
+    """
+    block = 64 * 1024 * 1024
+    gesamt = quelle.stat().st_size
+    getan = 0
+    start = time.time()
+    try:
+        with open(quelle, "rb") as q, open(ziel, "wb") as z:
+            while True:
+                brocken = q.read(block)
+                if not brocken:
+                    break
+                z.write(brocken)
+                getan += len(brocken)
+                vergangen = time.time() - start
+                if vergangen > 0:
+                    print(f"      kopiert {getan / GB:5.1f} / {gesamt / GB:.1f} GB"
+                          f"  ({getan / 1e6 / vergangen:.0f} MB/s)   ",
+                          end="\r", flush=True)
+    except OSError as e:
+        print()
+        sag(f"      Kopieren fehlgeschlagen: {e}")
+        ziel.unlink(missing_ok=True)
+        return False
+    print()
+    if ziel.stat().st_size != gesamt:
+        sag("      Kopieren fehlgeschlagen: Groesse stimmt nicht")
+        ziel.unlink(missing_ok=True)
+        return False
+    return True
+
+
 def ausfuehren(args, quelle_wurzel, ziel_wurzel):
     plan_datei = Path(args.plan)
     if not plan_datei.exists():
@@ -721,15 +825,57 @@ def ausfuehren(args, quelle_wurzel, ziel_wurzel):
         if daten["warnung"] and aktion == "ton+video":
             sag(f"      Achtung: {daten['warnung']}")
 
+        # Lokale Verarbeitung: die Quelle einmal in den Arbeitsordner kopieren
+        # und dort encoden. Klappt etwas davon nicht, wird einfach wie frueher
+        # direkt auf dem Server gearbeitet - das Original wird nie angefasst.
+        arbeit = None
+        lese_quelle = quelle
+        if args.arbeitsordner and not args.testlauf:
+            arbeit = Path(args.arbeitsordner) / ARBEITS_UNTERORDNER
+            frei = 0
+            try:
+                arbeit.mkdir(parents=True, exist_ok=True)
+                frei = shutil.disk_usage(arbeit).free
+            except OSError as e:
+                sag(f"      WARNUNG: Arbeitsordner nicht nutzbar ({e})")
+                arbeit = None
+            # Quelle und Ergebnis liegen gleichzeitig dort, beim Untertitel-
+            # Durchgang kurzzeitig sogar zwei Ergebnisdateien.
+            noetig = int(vorher * 2.2)
+            if arbeit and frei < noetig:
+                sag(f"      WARNUNG: im Arbeitsordner sind {frei / GB:.0f} GB frei, "
+                    f"gebraucht werden {noetig / GB:.0f} GB")
+                arbeit = None
+            if arbeit:
+                sag(f"      kopiere nach {arbeit}")
+                lese_quelle = arbeit / quelle.name
+                t_kopie = time.time()
+                if kopiere_mit_fortschritt(quelle, lese_quelle):
+                    sag(f"      kopiert in {(time.time() - t_kopie) / 60:.1f} min")
+                else:
+                    arbeit = None
+                    lese_quelle = quelle
+            if arbeit is None:
+                sag("      -> es wird direkt auf dem Server gearbeitet")
+
+        def raeume_arbeitsordner():
+            """Die lokale Kopie wegwerfen. Das Original bleibt unberuehrt."""
+            if arbeit is not None and lese_quelle != quelle:
+                lese_quelle.unlink(missing_ok=True)
+
         # Waehrend der Arbeit unter einem Zwischennamen speichern. Die Endung
         # muss .mkv bleiben, sonst weiss ffmpeg nicht, welches Format gemeint ist.
-        temp = ziel.with_name(ziel.stem + ".unfertig.mkv")
-        befehl = baue_befehl(quelle, temp, daten, hwaccel=args.hwaccel)
+        temp_ordner = arbeit if arbeit is not None else ziel.parent
+        temp = temp_ordner / (ziel.stem + ".unfertig.mkv")
+        befehl = baue_befehl(lese_quelle, temp, daten, hwaccel=args.hwaccel)
 
         subs = sub_streams_von(info)
         merge_noetig = daten["aktion"] == "ton+video" and (subs or hat_anhaenge(info))
 
         if args.testlauf:
+            if args.arbeitsordner:
+                sag(f"      (im Echtlauf wuerde die Datei vorher nach "
+                    f"{Path(args.arbeitsordner) / ARBEITS_UNTERORDNER} kopiert)")
             sag("      TESTLAUF, nichts wird ausgefuehrt. Befehl waere:")
             sag("      " + " ".join(f'"{t}"' if " " in t else t for t in befehl))
             if merge_noetig:
@@ -742,11 +888,11 @@ def ausfuehren(args, quelle_wurzel, ziel_wurzel):
         ziel.parent.mkdir(parents=True, exist_ok=True)
         start = time.time()
         ergebnis = subprocess.run(befehl)
-        dauer_lauf = time.time() - start
 
         if ergebnis.returncode != 0 or not temp.exists():
             sag(f"      FEHLER: ffmpeg hat abgebrochen (Code {ergebnis.returncode})")
             temp.unlink(missing_ok=True)
+            raeume_arbeitsordner()
             fehler += 1
             continue
 
@@ -757,6 +903,7 @@ def ausfuehren(args, quelle_wurzel, ziel_wurzel):
             sag(f"      FEHLER: Laufzeit weicht ab ({neue_dauer:.0f}s statt "
                 f"{daten['dauer']:.0f}s) - Datei verworfen")
             temp.unlink(missing_ok=True)
+            raeume_arbeitsordner()
             fehler += 1
             continue
 
@@ -764,8 +911,8 @@ def ausfuehren(args, quelle_wurzel, ziel_wurzel):
         # siehe baue_befehl) - jetzt per Copy-Durchgang aus dem Original holen.
         if merge_noetig:
             sag("      uebernehme Untertitel aus dem Original ...")
-            temp2 = ziel.with_name(ziel.stem + ".subs.mkv")
-            merge = baue_sub_merge_befehl(temp, quelle, temp2, subs)
+            temp2 = temp_ordner / (ziel.stem + ".subs.mkv")
+            merge = baue_sub_merge_befehl(temp, lese_quelle, temp2, subs)
             erg2 = subprocess.run(merge)
             if (erg2.returncode == 0 and temp2.exists()
                     and temp2.stat().st_size >= temp.stat().st_size):
@@ -777,7 +924,13 @@ def ausfuehren(args, quelle_wurzel, ziel_wurzel):
                 sag("      WARNUNG: Untertitel-Uebernahme fehlgeschlagen - "
                     "Datei bleibt ohne Untertitel")
 
-        temp.rename(ziel)
+        if arbeit is not None:
+            sag("      schiebe das Ergebnis auf den Server ...")
+            shutil.move(str(temp), str(ziel))
+        else:
+            temp.rename(ziel)
+        raeume_arbeitsordner()
+        dauer_lauf = time.time() - start
         nachher = ziel.stat().st_size
         gespart_gesamt += vorher - nachher
         fertig += 1
@@ -1210,6 +1363,11 @@ def main():
                    help="Beim Zurueckschieben die movie.nfo NICHT anpassen "
                         "(normalerweise wird sie an die neue Datei nachgezogen, "
                         "sonst arbeitet Jellyfin mit alten Streamdetails)")
+    p.add_argument("--arbeitsordner", default=ARBEITSORDNER, metavar="ORDNER",
+                   help="Filme zum Bearbeiten hierher kopieren, z.B. E:\\temp, "
+                        "statt direkt auf dem Server zu arbeiten. Lohnt sich, "
+                        "wenn der Server nebenbei anderes zu tun hat. "
+                        "Leer = wie bisher direkt auf dem Server.")
     p.add_argument("--hwaccel", action="store_true",
                    help="Auch beim Dekodieren die Grafikkarte nutzen (schneller, "
                         "kann aber bei manchen Dateien Probleme machen)")
