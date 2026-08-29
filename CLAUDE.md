@@ -72,6 +72,38 @@ Subprocess-Wrapper im Stil von `dv_remux/gui.py` mit Plan-Editor
 (MACHEN/AKTION direkt in der Tabelle umschalten). DV-Quellen werden nie
 neu kodiert, nur der Ton wird angefasst.
 
+- **Das Ziel ist immer `.mkv`** – auch bei `aktion="ton"`. Eine schon vom
+  Remux-Teil erzeugte DV-MP4 würde damit wieder zur MKV, und weil
+  `finde_originale()` nur über den **Namensstamm** zuordnet (Endung beliebig
+  aus `VIDEO_ENDUNGEN`), ersetzt die `.mkv` beim Zurückschieben die `.mp4`
+  und das Original wird gelöscht bzw. gesichert. Dagegen sperrt
+  `nur_umpacken()`: MP4-Quelle + reiner Ton-Lauf + `ton_ersparnis <= 0` →
+  `MACHEN=nein` im Plan **und** harter Skip im `--run`, damit ein
+  Umschalten im Plan-Editor die Sperre nicht aushebelt. Ein bewusst
+  eingetragenes `ton+video` läuft weiter. Die DV-Signalisierung selbst
+  übersteht MP4→MKV übrigens (ffmpeg 9.0 reicht den DOVI-Record beim Copy
+  vollständig durch, an einem Fragment per ffprobe geprüft) – gesperrt wird
+  wegen des Containerwechsels und der gelöschten Quelle, nicht wegen
+  DV-Verlust.
+- **Die NFO wird beim Zurückschieben nachgezogen**, nicht beim `--run`:
+  solange die neue Datei in `Y:\_slim` liegt, ist die NFO neben dem Original
+  ja korrekt. `aktualisiere_nfo()` in `Filme_verkleinern.py` (eigene Funktion,
+  **kein** Import aus `dv_remux/pipeline.py` – die dortige lässt Audio und
+  Video ausdrücklich unangetastet und baut `<subtitle>` aus externen SRTs neu)
+  schreibt `original_filename`, `<video>` und **alle `<audio>`-Einträge neu**
+  (der Lauf wirft Spuren weg und wandelt TrueHD/DTS-MA nach E-AC3) und
+  entfernt `<data>`. `<subtitle>` bleibt bewusst stehen, dort führt der
+  Remux-Lauf die externen `.srt` – ein Neuaufbau würde die löschen. Backup
+  nach `<name>.nfo.vor_slim.bak`, damit das `movie.nfo.bak` des Remux-Laufs
+  erhalten bleibt. `finde_nfo()` nimmt `movie.nfo` nur, wenn höchstens **eine**
+  Videodatei im Ordner liegt. Abschalten: `--keine-nfo`.
+- **AC-4 kann ffmpeg 9.0 nicht anfassen.** `-codecs` zeigt `..A.L. ac4`,
+  also leere Decode- *und* Encode-Felder; `-h encoder=ac4` meldet „no
+  encoders available". Es gibt keine freie AC-4-Bibliothek (Dolby-Lizenz),
+  weder zum Kodieren noch zum Dekodieren – solche Spuren sind nur
+  kopierbar (`NUR_KOPIERBAR`, geprüft in `darf_umwandeln()` vor
+  `ist_verlustfrei()`).
+
 ## Dolby-Vision-Box und anamorphe Quellen (Stolperfallen)
 
 - **Es gibt zwei Boxnamen für denselben Record.** Nach der Dolby-ISOBMFF-Spec

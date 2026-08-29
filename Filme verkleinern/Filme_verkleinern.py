@@ -71,6 +71,12 @@ ERKENNTNISSE (empirisch verifiziert, Aug 2026, ffmpeg 9.0 / AMD hevc_amf):
     erhalten. HDR10+-Dynamikdaten und Dolby-Vision-RPU ueberleben einen
     Re-Encode dagegen NICHT - DV-Quellen werden deshalb automatisch auf
     "ton" (reines Copy) zurueckgestuft.
+  * AC-4 ist in ffmpeg 9.0 nur eine Codec-ID, kein Codec: "-codecs" zeigt
+    "..A.L. ac4" mit leeren Decode- UND Encode-Feldern, "-h encoder=ac4"
+    antwortet "no encoders available". Es gibt keine freie AC-4-Bibliothek
+    zum Einkompilieren (Dolby-Lizenz), also auch kein Neukodieren nach AC-4
+    und kein Umwandeln VON AC-4. Solche Spuren koennen nur kopiert werden -
+    siehe NUR_KOPIERBAR.
   * Erfahrungswerte RX-7000-Klasse: 2160p mit 22 Mbit/s ~90 fps (3,9x);
     1608p-Cinemascope mit 14 Mbit/s ~185 fps (7,8x).
 """
@@ -82,6 +88,7 @@ import shutil
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
 
@@ -107,7 +114,8 @@ ENCODER = "hevc_amf"
 # Ziel-Bitrate fuer Video, je nach Bildhoehe (in Bit pro Sekunde).
 # Kleiner = kleinere Datei, aber schlechteres Bild.
 ZIEL_BITRATE = {
-    2000: 22_000_000,   # 4K / 2160p
+    2000: 28_000_000,   # 4K / 2160p (28 statt 22 Mbit: bei dunklen HDR-Gradienten
+                        #             neigt hevc_amf sonst zu Banding)
     1400: 14_000_000,   # 1440p
      900:  9_000_000,   # 1080p
      600:  5_000_000,   # 720p
@@ -139,6 +147,16 @@ VIDEO_ENDUNGEN = {".mkv", ".mp4", ".m4v", ".avi", ".ts", ".m2ts"}
 VERLUSTFREI = {"truehd", "mlp", "flac", "pcm_s16le", "pcm_s24le",
                "pcm_bluray", "pcm_dvd", "alac"}
 
+# Codecs, die ffmpeg 9.0 weder dekodieren noch kodieren kann - fuer sie gibt
+# es nur "copy". Ein eac3-Versuch wuerde sofort mit "Decoder not found"
+# abbrechen, egal was die Bewertung sagt. AC-4 steht hier, weil ffmpeg den
+# Codec nur kennt (Demuxen/Copy), aber keinen Coder mitbringt.
+NUR_KOPIERBAR = {"ac4"}
+
+# Quell-Container, die beim Verkleinern zwangslaeufig auf .mkv wechseln
+# (das Ziel ist immer .mkv, siehe ausfuehren()).
+MP4_ENDUNGEN = {".mp4", ".m4v"}
+
 SPRACH_ALIASSE = {
     "de": "de", "deu": "de", "ger": "de", "german": "de",
     "en": "en", "eng": "en", "english": "en",
@@ -150,6 +168,9 @@ SCHAETZUNG = {
     "pcm_s16le": 4_600_000, "pcm_s24le": 6_900_000, "pcm_bluray": 4_600_000,
     "eac3": 640_000, "ac3": 448_000, "dts": 1_500_000,
     "aac": 256_000, "opus": 256_000, "vorbis": 224_000, "mp3": 192_000,
+    # AC-4 ist sehr effizient; Streaming-Atmos liegt meist bei 256-448k.
+    # Ohne Decoder liefert ffprobe hier ohnehin selten eine echte Bitrate.
+    "ac4": 320_000,
 }
 
 JA_WOERTER = {"ja", "j", "yes", "y", "x", "1", "true", "wahr"}
@@ -201,6 +222,18 @@ def ist_verlustfrei(stream):
     return codec == "dts" and ("MA" in profil or "LOSSLESS" in profil)
 
 
+def darf_umwandeln(stream):
+    """
+    Wahr, wenn die Spur nach EAC3 umgewandelt werden darf: verlustfrei (lohnt
+    sich) und von ffmpeg dekodierbar (geht ueberhaupt). Die zweite Bedingung
+    hat Vorrang - ohne Decoder wuerde ffmpeg die ganze Datei abbrechen.
+    """
+    codec = (stream.get("codec_name") or "").lower()
+    if codec in NUR_KOPIERBAR:
+        return False
+    return ist_verlustfrei(stream)
+
+
 def bitrate_von(stream):
     """Bitrate der Spur - echt wenn bekannt, sonst geschaetzt."""
     tags = stream.get("tags") or {}
@@ -242,7 +275,7 @@ def waehle_tonspuren(audiospuren):
             gewaehlt.append(max(kandidaten,
                                 key=lambda s: (int(s.get("channels") or 0),
                                                bitrate_von(s))))
-    return [(s, "eac3" if ist_verlustfrei(s) else "copy") for s in gewaehlt]
+    return [(s, "eac3" if darf_umwandeln(s) else "copy") for s in gewaehlt]
 
 
 # ---------------------------------------------------------------------------
@@ -268,6 +301,26 @@ def hdr_art(video):
     if trc in ("arib-std-b67", "hlg"):
         return "HLG"
     return "SDR"
+
+
+def nur_umpacken(endung, aktion, ton_ersparnis):
+    """
+    Wahr, wenn ein Lauf nur den Container wechseln wuerde, ohne ein Byte zu
+    sparen: MP4-Quelle (Ziel ist immer .mkv), reiner Ton-Durchgang und daran
+    nichts zu holen.
+
+    Das ist nicht bloss nutzlos, sondern schaedlich: beim Zurueckschieben
+    ordnet finde_originale() nur ueber den Namensstamm zu, die fertige .mkv
+    ersetzt also die Original-.mp4 und diese wird geloescht bzw. gesichert.
+    Aus einer von dv_remux_gui.py erzeugten Dolby-Vision-MP4 wuerde so wieder
+    eine MKV - genau die Richtung, gegen die das Remux-Werkzeug arbeitet.
+    Die DV-Signalisierung selbst uebersteht den Containerwechsel (ffmpeg 9.0
+    reicht den DOVI-Record beim Copy vollstaendig ins MKV durch, an einem
+    Fragment per ffprobe geprueft) - gesperrt wird wegen des Containers und
+    der geloeschten Quelle, nicht wegen DV-Verlust.
+    """
+    return (endung.lower() in MP4_ENDUNGEN and aktion == "ton"
+            and ton_ersparnis <= 0)
 
 
 def analysiere(datei):
@@ -353,6 +406,15 @@ def bewerte(datei, info, stufe):
             machen = "nein"
         if MIN_GROESSE_GB and groesse < MIN_GROESSE_GB * GB:
             machen = "nein"
+
+    # Sperre gegen reines Umpacken (Begruendung siehe nur_umpacken)
+    if nur_umpacken(datei.suffix, aktion, ton_ersparnis):
+        machen = "nein"
+        # Neutral formuliert: die Warnung wandert in den Plan und bleibt dort
+        # stehen, auch wenn im Editor auf ton+video umgestellt wird - dann
+        # greift die Sperre nicht mehr und "gesperrt" waere gelogen.
+        warnungen.append("MP4 ohne Ton-Ersparnis - ein reiner Ton-Lauf wuerde "
+                         "nur nach MKV umpacken")
 
     return {
         "machen": machen,
@@ -634,6 +696,16 @@ def ausfuehren(args, quelle_wurzel, ziel_wurzel):
             continue
         daten["aktion"] = aktion if aktion in ("ton", "ton+video") else "ton"
 
+        # Harte Sperre - greift auch dann, wenn im Plan-Editor MACHEN auf "ja"
+        # gestellt wurde. Geprueft wird gegen die Aktion aus dem Plan, ein
+        # bewusst eingetragenes "ton+video" laeuft also weiterhin.
+        if nur_umpacken(quelle.suffix, daten["aktion"], daten["ton_ersparnis"]):
+            sag(f"{kopf}\n      GESPERRT: MP4-Quelle ohne Ersparnis - der Lauf "
+                f"wuerde die Datei nur nach MKV umpacken und beim "
+                f"Zurueckschieben das Original ersetzen")
+            uebersprungen += 1
+            continue
+
         ziel = ziel_wurzel / Path(rel).with_suffix(".mkv")
         if ziel.exists() and ziel.stat().st_size > 0:
             sag(f"{kopf}\n      uebersprungen: gibt es im Zielordner schon")
@@ -741,6 +813,212 @@ def finde_originale(ziel_pfad):
                   and f.stem.lower() == stamm)
 
 
+# ---------------------------------------------------------------------------
+# movie.nfo nachziehen
+# ---------------------------------------------------------------------------
+
+# Der Remux-Teil (dv_remux) legt sein Backup als "<name>.nfo.bak" ab. Wir
+# nehmen absichtlich eine andere Endung, damit ein Verkleinern-Lauf den
+# Remux-Stand nicht ueberschreibt.
+NFO_BACKUP_ENDUNG = ".nfo.vor_slim.bak"
+
+# ffprobe meldet je nach Container "ger" oder "deu"; die NFO benutzt die
+# ISO-639-2/T-Form, die auch tinyMediaManager schreibt.
+NFO_SPRACHE = {"de": "deu", "ger": "deu", "deu": "deu",
+               "en": "eng", "eng": "eng"}
+
+
+def finde_nfo(video_pfad):
+    """
+    Die NFO zur Videodatei. Zwei Ablagearten, wie im Remux-Teil:
+      <Ordner>/<Stem>.nfo   eindeutig zugeordnet, hat Vorrang
+      <Ordner>/movie.nfo    nur wenn hoechstens EINE Videodatei im Ordner
+                            liegt - bei mehreren Filmen in einem Ordner waere
+                            die Zuordnung geraten, und eine falsch gepatchte
+                            NFO ist schlimmer als eine nicht gepatchte.
+    """
+    eigene = video_pfad.parent / (video_pfad.stem + ".nfo")
+    if eigene.is_file():
+        return eigene
+    movie = video_pfad.parent / "movie.nfo"
+    if not movie.is_file():
+        return None
+    videos = [d for d in video_pfad.parent.iterdir()
+              if d.is_file() and d.suffix.lower() in VIDEO_ENDUNGEN]
+    return movie if len(videos) <= 1 else None
+
+
+def _nfo_setze(eltern, tag, wert):
+    """<tag>wert</tag> schreiben - vorhandenes Element wird ueberschrieben."""
+    el = eltern.find(tag)
+    if el is None:
+        el = ET.SubElement(eltern, tag)
+    el.text = str(wert)
+
+
+def _video_bitrate_aus_info(info, video):
+    """Bitrate der Videospur - echt wenn ffprobe sie kennt, sonst gerechnet."""
+    for quelle in (video, video.get("tags") or {}):
+        wert = quelle.get("bit_rate") or quelle.get("BPS")
+        if wert:
+            try:
+                return int(wert)
+            except (TypeError, ValueError):
+                pass
+    # MKV liefert fuer HEVC meist keine Stream-Bitrate: Gesamt minus Ton
+    fmt = info.get("format", {})
+    try:
+        gesamt = int(fmt["bit_rate"])
+    except (KeyError, TypeError, ValueError):
+        return 0
+    ton = sum(bitrate_von(s) for s in info.get("streams", [])
+              if s.get("codec_type") == "audio")
+    return max(0, gesamt - ton)
+
+
+def aktualisiere_nfo(nfo_pfad, video_pfad, info):
+    """
+    Zieht die NFO an die neue Datei nach, damit Jellyfin nicht mit veralteten
+    Streamdetails weiterarbeitet. Gibt die Liste der Aenderungen zurueck
+    (leer = nichts zu tun) oder None, wenn etwas schiefging.
+
+    Angepasst wird:
+      <original_filename>  neuer Dateiname (die Endung wechselt auf .mkv)
+      <streamdetails><audio>  komplett neu aus den echten Spuren der neuen
+                              Datei - der Lauf wirft Spuren weg und wandelt
+                              TrueHD/DTS-MA nach EAC3, eine NFO mit fuenf
+                              TrueHD-Spuren passt danach nicht mehr
+      <streamdetails><video>  codec, micodec, bitrate, width, height
+      <streamdetails><data>   raus; Datenspuren werden nie mitgemappt
+
+    <subtitle> bleibt absichtlich unberuehrt: dort stehen auch die externen
+    .srt-Dateien, die der Remux-Lauf eingetragen hat. Ein Neuaufbau aus den
+    eingebetteten Spuren wuerde die loeschen. Der Lauf mappt alle Untertitel
+    mit "-map 0:s?" durch, die Sprachen bleiben also gleich; nur der
+    Codec-Name kann sich aendern (mov_text -> srt).
+    """
+    try:
+        rohtext = nfo_pfad.read_text(encoding="utf-8")
+        # insert_comments haelt Kommentare INNERHALB von <movie> fest. Ein
+        # Kommentar im Prolog (vor <movie>) waere vom Wurzelelement aus nicht
+        # erreichbar und ginge verloren - in der Bibliothek gibt es aktuell
+        # keine NFO mit Kommentar (geprueft), deshalb kein Sonderfall dafuer.
+        parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
+        wurzel = ET.fromstring(rohtext, parser=parser)
+    except (OSError, ET.ParseError, TypeError) as problem:
+        sag(f"      NFO nicht lesbar ({problem}) - bleibt unveraendert")
+        return None
+
+    streams = info.get("streams", [])
+    video = next((s for s in streams if s.get("codec_type") == "video"
+                  and (s.get("disposition") or {}).get("attached_pic") != 1), None)
+    audios = [s for s in streams if s.get("codec_type") == "audio"]
+    aenderungen = []
+
+    # --- 1. original_filename ---
+    el_fn = wurzel.find("original_filename")
+    if el_fn is not None and (el_fn.text or "").strip() != video_pfad.name:
+        alt = (el_fn.text or "").strip()
+        el_fn.text = video_pfad.name
+        aenderungen.append(f"original_filename: {alt} -> {video_pfad.name}")
+
+    details = wurzel.find("./fileinfo/streamdetails")
+    if details is None:
+        if aenderungen:
+            _nfo_schreiben(nfo_pfad, rohtext, wurzel)
+        return aenderungen
+
+    # --- 2. Videospur ---
+    if video is not None:
+        codec = (video.get("codec_name") or "").lower()
+        el_v = details.find("video")
+        if el_v is None:
+            el_v = ET.SubElement(details, "video")
+        alt_codec = (el_v.findtext("codec") or "").lower()
+        alt_rate = el_v.findtext("bitrate") or "?"
+        neu_rate = _video_bitrate_aus_info(info, video)
+        _nfo_setze(el_v, "codec", codec)
+        _nfo_setze(el_v, "micodec", codec)
+        if neu_rate:
+            _nfo_setze(el_v, "bitrate", neu_rate)
+        if video.get("width"):
+            _nfo_setze(el_v, "width", int(video["width"]))
+        if video.get("height"):
+            _nfo_setze(el_v, "height", int(video["height"]))
+        if alt_codec != codec:
+            aenderungen.append(f"video codec: {alt_codec or '?'} -> {codec}")
+        if neu_rate and str(alt_rate) != str(neu_rate):
+            aenderungen.append(f"video bitrate: {alt_rate} -> {neu_rate}")
+
+    # --- 3. Tonspuren komplett neu ---
+    alte_audio = details.findall("audio")
+    alt_beschreibung = ", ".join(
+        f"{(a.findtext('language') or '??')}/{(a.findtext('codec') or '?')}"
+        for a in alte_audio) or "keine"
+    for el in alte_audio:
+        details.remove(el)
+    for spur in audios:
+        el_a = ET.SubElement(details, "audio")
+        codec = (spur.get("codec_name") or "").lower()
+        sprache = sprache_von(spur) or "und"
+        disp = spur.get("disposition") or {}
+        _nfo_setze(el_a, "codec", codec)
+        _nfo_setze(el_a, "micodec", codec)
+        _nfo_setze(el_a, "bitrate", bitrate_von(spur))
+        _nfo_setze(el_a, "language", NFO_SPRACHE.get(sprache, sprache))
+        _nfo_setze(el_a, "scantype", "progressive")
+        _nfo_setze(el_a, "channels", int(spur.get("channels") or 2))
+        _nfo_setze(el_a, "samplingrate", int(spur.get("sample_rate") or 48000))
+        _nfo_setze(el_a, "default", "True" if disp.get("default") else "False")
+        _nfo_setze(el_a, "forced", "True" if disp.get("forced") else "False")
+    neu_beschreibung = ", ".join(
+        f"{NFO_SPRACHE.get(sprache_von(s) or 'und', sprache_von(s) or 'und')}"
+        f"/{(s.get('codec_name') or '?').lower()}" for s in audios) or "keine"
+    if alt_beschreibung != neu_beschreibung:
+        aenderungen.append(f"audio: {alt_beschreibung} -> {neu_beschreibung}")
+
+    # --- 4. Datenspuren raus ---
+    alte_daten = details.findall("data")
+    for el in alte_daten:
+        details.remove(el)
+    if alte_daten:
+        aenderungen.append(f"{len(alte_daten)} Datenspur-Eintrag/-Eintraege entfernt")
+
+    if not aenderungen:
+        return []
+    if not _nfo_schreiben(nfo_pfad, rohtext, wurzel):
+        return None
+    return aenderungen
+
+
+def _nfo_schreiben(nfo_pfad, rohtext, wurzel):
+    """
+    Schreibt die NFO zurueck: Backup, dann atomar ueber eine Temp-Datei.
+    Die XML-Deklaration wird aus dem Original uebernommen - ET wuerde
+    standalone="yes" verlieren.
+    """
+    kopf = '<?xml version="1.0" encoding="utf-8" standalone="yes"?>'
+    if rohtext.lstrip().startswith("<?xml"):
+        kopf = rohtext[:rohtext.index("?>") + 2].strip()
+
+    bak = nfo_pfad.with_name(nfo_pfad.stem + NFO_BACKUP_ENDUNG)
+    try:
+        if not bak.exists():          # ein vorhandenes Backup ist heilig
+            shutil.copy2(nfo_pfad, bak)
+        try:
+            ET.indent(wurzel, space="  ")      # Python 3.9+
+        except AttributeError:
+            pass
+        temp = nfo_pfad.with_name(nfo_pfad.name + ".unfertig")
+        temp.write_text(kopf + "\n" + ET.tostring(wurzel, encoding="unicode")
+                        + "\n", encoding="utf-8")
+        temp.replace(nfo_pfad)                 # nie unlink+rename, siehe CLAUDE.md
+        return True
+    except OSError as problem:
+        sag(f"      NFO konnte nicht geschrieben werden: {problem}")
+        return False
+
+
 def zurueckschieben(args, quelle_wurzel, ziel_wurzel):
     sicherung_wurzel = Path(args.sicherung) if args.sicherung else None
 
@@ -789,6 +1067,10 @@ def zurueckschieben(args, quelle_wurzel, ziel_wurzel):
                     f"Original wird {was})")
             else:
                 sag(f"{kopf}\n      Original fehlt - wuerde nur verschoben")
+            if not args.keine_nfo:
+                nfo = finde_nfo(ziel_pfad)
+                sag(f"      NFO: {nfo.name} wuerde nachgezogen" if nfo
+                    else "      NFO: keine gefunden")
             verschoben += 1
             freigegeben += groesse_alt - groesse_neu
             continue
@@ -846,6 +1128,24 @@ def zurueckschieben(args, quelle_wurzel, ziel_wurzel):
         freigegeben += groesse_alt - groesse_neu
         sag(f"{kopf}\n      zurueckgeschoben nach {ziel_pfad.parent}"
             + ("" if originale else "  (kein Original vorhanden)"))
+
+        # Jetzt - und erst jetzt - ist die NFO falsch: die neue Datei steht an
+        # der Stelle des Originals, hat aber anderen Namen, Codec und Tonspuren.
+        # Vorher (nach --run) lag sie noch unangetastet in Y:\_slim.
+        if not args.keine_nfo:
+            nfo = finde_nfo(ziel_pfad)
+            if nfo is None:
+                sag("      keine NFO gefunden (nichts anzupassen)")
+            else:
+                aenderungen = aktualisiere_nfo(nfo, ziel_pfad, info)
+                if aenderungen is None:
+                    pass                     # Fehlermeldung kam schon
+                elif not aenderungen:
+                    sag(f"      {nfo.name} war schon aktuell")
+                else:
+                    sag(f"      {nfo.name} angepasst:")
+                    for zeile in aenderungen:
+                        sag(f"         {zeile}")
 
     # Leergewordene Ordner im Zielordner aufraeumen (tiefste zuerst)
     if args.run:
@@ -906,6 +1206,10 @@ def main():
     p.add_argument("--ab-groesse", type=float, default=MIN_GROESSE_GB,
                    dest="ab_groesse", metavar="GB",
                    help="Nur Dateien ab dieser Groesse in GB anfassen, z.B. --ab-groesse 16")
+    p.add_argument("--keine-nfo", action="store_true", dest="keine_nfo",
+                   help="Beim Zurueckschieben die movie.nfo NICHT anpassen "
+                        "(normalerweise wird sie an die neue Datei nachgezogen, "
+                        "sonst arbeitet Jellyfin mit alten Streamdetails)")
     p.add_argument("--hwaccel", action="store_true",
                    help="Auch beim Dekodieren die Grafikkarte nutzen (schneller, "
                         "kann aber bei manchen Dateien Probleme machen)")

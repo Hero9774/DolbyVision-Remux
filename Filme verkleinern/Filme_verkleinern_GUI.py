@@ -9,7 +9,9 @@ Grafische Oberfläche für Filme_verkleinern.py – im Stil des DV Remux Tools.
 Die GUI ruft das Kommandozeilen-Script als Unterprozess auf; die gesamte
 Logik bleibt in Filme_verkleinern.py. Zusätzlich gibt es einen Plan-Editor:
 plan.csv wird direkt in der Tabelle bearbeitet (MACHEN/AKTION umschalten),
-der Umweg über Excel entfällt.
+der Umweg über Excel entfällt. Ein Klick auf eine Spaltenüberschrift sortiert
+die Anzeige (2. Klick dreht die Richtung, 3. Klick stellt die Plan-Reihenfolge
+wieder her); gespeichert wird plan.csv immer in ihrer ursprünglichen Reihenfolge.
 
 Start:  python Filme_verkleinern_GUI.py
 """
@@ -23,6 +25,7 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import ttk, filedialog, scrolledtext, messagebox
 from pathlib import Path
 
@@ -85,6 +88,8 @@ class App(tk.Tk):
         self.plan_zeilen = []            # Zeilen-Dicts aus plan.csv
         self.plan_spalten = []
         self.letzter_modus = ""
+        self.sort_spalte    = None       # aktive Sortierspalte im Plan-Editor
+        self.sort_umgekehrt = False
         cfg = config_laden()
 
         self.var_quelle    = tk.StringVar(value=cfg.get("quelle", r"Y:\Shared Movies"))
@@ -342,9 +347,19 @@ class App(tk.Tk):
         wrapper.pack(fill="both", expand=True, padx=8, pady=(0, 8))
         self.tree = ttk.Treeview(wrapper, columns=self.PLAN_ANZEIGE,
                                  show="headings", selectmode="extended")
+        # Der Sortierpfeil verlängert den Kopftext – zu schmale Spalten würden ihn
+        # abschneiden, die Sortierung wäre dann unsichtbar. Breite deshalb messen,
+        # nicht raten (Consolas-Breite hängt an der DPI-Skalierung des Systems).
+        kopf_font = tkfont.Font(
+            font=ttk.Style(self).lookup("Treeview.Heading", "font")
+            or ("Consolas", 9, "bold"))
         for sp in self.PLAN_ANZEIGE:
-            self.tree.heading(sp, text=sp)
-            self.tree.column(sp, width=breiten[sp], anchor="w", stretch=(sp == "DATEI"))
+            self.tree.heading(sp, text=sp,
+                              command=lambda s=sp: self._sortiere(s, umschalten=True))
+            noetig = max(kopf_font.measure(sp + m)
+                         for m in (self.SORT_AUF, self.SORT_AB)) + 14
+            self.tree.column(sp, width=max(breiten[sp], noetig), minwidth=noetig,
+                             anchor="w", stretch=(sp == "DATEI"))
         vsb = ttk.Scrollbar(wrapper, orient="vertical", command=self.tree.yview)
         hsb = ttk.Scrollbar(wrapper, orient="horizontal", command=self.tree.xview)
         self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
@@ -411,7 +426,64 @@ class App(tk.Tk):
             tag = "ja" if machen in JA_WOERTER else "nein"
             self.tree.insert("", "end", iid=str(i), tags=(tag,),
                              values=[z.get(sp, "") for sp in self.PLAN_ANZEIGE])
+        self._sortiere(self.sort_spalte)      # aktive Sortierung beibehalten
         self._plan_summe()
+
+    # ─── Sortierung (nur Anzeige, plan.csv behält seine Reihenfolge) ─────────
+    NUM_SPALTEN = {"NR", "SPART_GB", "GROESSE_GB", "NEU_GB", "VIDEO_MBIT",
+                   "ZIEL_MBIT", "AUFLOESUNG", "TONSPUREN"}
+    SORT_AUF = " ▲"
+    SORT_AB  = " ▼"
+
+    def _sortier_schluessel(self, zeile, spalte):
+        """Leere Felder landen immer am Ende, Zahlen werden als Zahlen sortiert."""
+        roh = (zeile.get(spalte) or "").strip()
+        if spalte in self.NUM_SPALTEN:
+            treffer = re.search(r"-?\d+(?:[.,]\d+)?", roh)
+            if not treffer:
+                return (1, 0.0)
+            return (0, float(treffer.group().replace(",", ".")))
+        return (0, roh.casefold()) if roh else (1, "")
+
+    def _sortiere(self, spalte, umschalten=False):
+        """umschalten=True: Klick auf die Kopfzeile (Richtung kippt).
+        umschalten=False: bestehende Sortierung erneut anwenden."""
+        if umschalten:
+            if spalte == self.sort_spalte:
+                if self.sort_umgekehrt:      # 3. Klick: zurück zur Plan-Reihenfolge
+                    self._sortierung_aufheben()
+                    return
+                self.sort_umgekehrt = True
+            else:
+                self.sort_spalte, self.sort_umgekehrt = spalte, False
+        elif spalte is None:
+            self._kopfzeilen_aktualisieren()
+            return
+
+        # Zwei Durchgänge: erst der Wert (mit Richtung), dann stabil nach dem
+        # Leer-Marker. Ein einzelnes sorted() würde den Marker mitdrehen und
+        # leere Felder bei absteigender Sortierung nach oben holen.
+        schl = [self._sortier_schluessel(z, self.sort_spalte)
+                for z in self.plan_zeilen]
+        reihenfolge = sorted(range(len(schl)), key=lambda i: schl[i][1],
+                             reverse=self.sort_umgekehrt)
+        reihenfolge.sort(key=lambda i: schl[i][0])
+        for pos, i in enumerate(reihenfolge):
+            self.tree.move(str(i), "", pos)
+        self._kopfzeilen_aktualisieren()
+
+    def _sortierung_aufheben(self):
+        self.sort_spalte, self.sort_umgekehrt = None, False
+        for i in range(len(self.plan_zeilen)):
+            self.tree.move(str(i), "", i)
+        self._kopfzeilen_aktualisieren()
+
+    def _kopfzeilen_aktualisieren(self):
+        for sp in self.PLAN_ANZEIGE:
+            marke = ""
+            if sp == self.sort_spalte:
+                marke = self.SORT_AB if self.sort_umgekehrt else self.SORT_AUF
+            self.tree.heading(sp, text=sp + marke)
 
     def _plan_summe(self):
         ja = [z for z in self.plan_zeilen
