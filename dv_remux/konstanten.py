@@ -6,7 +6,7 @@ from pathlib import Path
 # Dieses Modul liegt in dv_remux/ – der Projekt-Root ist eine Ebene höher.
 PROJEKT_ROOT = Path(__file__).resolve().parent.parent
 
-VERSION      = "5.13.0"
+VERSION      = "5.14.0"
 CONFIG_ORDNER = PROJEKT_ROOT / "config"
 CONFIG_DATEI  = CONFIG_ORDNER / "dv_remux_config.json"
 LOG_ORDNER    = PROJEKT_ROOT / "logs"
@@ -22,6 +22,12 @@ SICHERUNGS_ORDNER_NAME = "old MKV"
 DOVI_TOOL     = PROJEKT_ROOT / "tools" / (
     "dovi_tool.exe" if sys.platform == "win32" else "dovi_tool")
 LOKALE_KOPIE_PUFFER = 2.3   # Sicherheitsfaktor für Platzbedarf bei lokaler Arbeitskopie
+# Unterprogramm "Filme verkleinern": eigenständige GUI im Nachbarordner.
+# Wird aus der Haupt-GUI als EIGENER Prozess gestartet (kein Toplevel):
+# beide GUIs konfigurieren ttk.Style global und würden sich im selben
+# Tk-Interpreter gegenseitig umstylen; außerdem treibt die Verkleinerer-GUI
+# ihr CLI-Skript ohnehin per Subprozess.
+VERKLEINERER_GUI = PROJEKT_ROOT / "Filme verkleinern" / "Filme_verkleinern_GUI.py"
 SPRACHEN      = {"de": "Deutsch", "en": "English"}
 SPRACHE_DEFAULT = "en"
 

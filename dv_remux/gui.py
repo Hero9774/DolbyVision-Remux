@@ -12,7 +12,8 @@ import tkinter as tk
 from tkinter import ttk, filedialog, scrolledtext, messagebox
 from pathlib import Path
 
-from dv_remux.konstanten import VERSION, DOVI_TOOL, SPRACHE_DEFAULT, SPRACHEN
+from dv_remux.konstanten import (VERSION, DOVI_TOOL, SPRACHE_DEFAULT,
+                                 SPRACHEN, VERKLEINERER_GUI)
 from dv_remux.config import config_laden, config_speichern
 from dv_remux.sprache import t, setze_sprache
 from dv_remux.worker import verarbeite_sammlung, verarbeite_serien, verarbeite_einzelordner
@@ -121,6 +122,7 @@ class App(tk.Tk):
         self.var_autoscroll     = tk.BooleanVar(value=True)
         self.stopp_event    = threading.Event()
         self.konverter_fenster = None   # Unterprogramm Video-Konverter (Toplevel)
+        self.verkleinerer_prozess = None  # Unterprogramm Filme verkleinern (eigener Prozess)
 
         self._stil()
         self._gui()
@@ -167,6 +169,7 @@ class App(tk.Tk):
         self.btn_log.configure(text=t("gui.btn_log_open"))
         self.btn_log_leeren.configure(text=t("gui.btn_log_clear"))
         self.btn_konverter.configure(text=t("gui.btn_konverter"))
+        self.btn_verkleinerer.configure(text=t("gui.btn_verkleinerer"))
         self.task_film_lbl.configure(text=t("gui.task_film"))
         self.task_schritt_lbl.configure(text=t("gui.task_schritt"))
         self.task_status_lbl.configure(text=t("gui.task_status"))
@@ -511,6 +514,13 @@ class App(tk.Tk):
         self.btn_konverter.pack(side="right")
         _Tooltip(self.btn_konverter, lambda: t("gui.btn_konverter_tip"),
                  bg=self.PANEL2, fg=self.TEXT, border=self.BORDER)
+        # Unterprogramm: Filme verkleinern (eigener Prozess, läuft unabhängig)
+        self.btn_verkleinerer = ttk.Button(
+            bf, text=t("gui.btn_verkleinerer"), style="Log.TButton",
+            command=self._verkleinerer_oeffnen)
+        self.btn_verkleinerer.pack(side="right", padx=(0,8))
+        _Tooltip(self.btn_verkleinerer, lambda: t("gui.btn_verkleinerer_tip"),
+                 bg=self.PANEL2, fg=self.TEXT, border=self.BORDER)
 
         # ── Status-Zeile (eigene Reihe, damit sie nicht von Buttons überlagert wird)
         status_frame = ttk.Frame(self)
@@ -618,6 +628,35 @@ class App(tk.Tk):
         # Lazy-Import: konverter_gui greift seinerseits auf dieses Modul zu
         from dv_remux.konverter_gui import oeffne_konverter
         oeffne_konverter(self)
+
+    # ─── Filme verkleinern (Unterprogramm, eigener Prozess) ───────────────────
+    def _verkleinerer_oeffnen(self):
+        """Startet die Filme-verkleinern-GUI als eigenen Prozess.
+
+        Bewusst KEIN Toplevel: beide GUIs setzen ttk.Style global und würden
+        sich im selben Tk-Interpreter gegenseitig umstylen. Ein zweiter Start
+        wird verweigert, solange die erste Instanz lebt – zwei Instanzen
+        würden konkurrierend an derselben plan.csv arbeiten.
+        """
+        if (self.verkleinerer_prozess is not None
+                and self.verkleinerer_prozess.poll() is None):
+            self.status_lbl.configure(
+                text=t("gui.verkleinerer_laeuft"), fg=self.YELLOW)
+            return
+        if not VERKLEINERER_GUI.exists():
+            self.status_lbl.configure(
+                text=t("gui.verkleinerer_fehlt", pfad=VERKLEINERER_GUI),
+                fg=self.RED)
+            return
+        try:
+            self.verkleinerer_prozess = subprocess.Popen(
+                [sys.executable, str(VERKLEINERER_GUI)],
+                cwd=str(VERKLEINERER_GUI.parent))
+            self.status_lbl.configure(
+                text=t("gui.verkleinerer_gestartet"), fg=self.MUTED)
+        except OSError as e:
+            self.status_lbl.configure(
+                text=t("gui.verkleinerer_startfehler", fehler=e), fg=self.RED)
 
     # ─── Config als dict (für config_speichern) ────────────────────────────────
     def _config_dict(self) -> dict:

@@ -1,8 +1,17 @@
 """
-dv_remux_gui.py  v5.13.0
+dv_remux_gui.py  v5.14.0
 ========================
 GUI tool: Dolby Vision MKV → MP4 remux + SRT subtitle extraction
 For Jellyfin / LG TV
+
+New in v5.14.0:
+  • "Shrink Movies" button in the main GUI: launches the standalone
+    Filme-verkleinern GUI from the neighbouring folder as its OWN process.
+    Deliberately not a Toplevel window - both GUIs configure ttk.Style
+    globally and would restyle each other inside one Tk interpreter; the
+    shrink GUI drives its CLI script via subprocess anyway. A second start
+    is refused while the first instance is alive (one plan.csv, one
+    instance). CLI usage of the shrink tool is unchanged.
 
 New in v5.13.0:
   • TrueHD rescue: TrueHD tracks are still dropped (not playable in MP4),
