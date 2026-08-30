@@ -119,7 +119,10 @@ def ermittle_audio_streams(ffprobe: Path, mkv_pfad: Path) -> list:
         return [
             {"index":   s.get("index", "?"),
              "codec":   s.get("codec_name", "unbekannt"),
-             "kanaele": int(s.get("channels") or 2)}
+             "kanaele": int(s.get("channels") or 2),
+             # Sprache braucht der TrueHD-Rettungsfall (plane_audio_spuren):
+             # "und" = undefiniert, so liefert es auch ffprobe bei fehlendem Tag.
+             "sprache": ((s.get("tags") or {}).get("language") or "und").lower()}
             for s in daten.get("streams", [])
         ]
     except Exception:

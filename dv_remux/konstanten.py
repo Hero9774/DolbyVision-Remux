@@ -6,7 +6,7 @@ from pathlib import Path
 # Dieses Modul liegt in dv_remux/ – der Projekt-Root ist eine Ebene höher.
 PROJEKT_ROOT = Path(__file__).resolve().parent.parent
 
-VERSION      = "5.12.1"
+VERSION      = "5.13.0"
 CONFIG_ORDNER = PROJEKT_ROOT / "config"
 CONFIG_DATEI  = CONFIG_ORDNER / "dv_remux_config.json"
 LOG_ORDNER    = PROJEKT_ROOT / "logs"

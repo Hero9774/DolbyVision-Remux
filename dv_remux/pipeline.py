@@ -201,40 +201,32 @@ def konvertiere_dv_p5_zu_p8(
         log_q.put(("INFO", text))
         log_zeilen.append(_bereinige_log(text))
 
-        # Audio: alle kompatiblen Spuren aus Original-MKV (TrueHD ausschließen)
+        # Audio: TrueHD raus, Rettungsfall siehe plane_audio_spuren
         alle_audio = ermittle_audio_streams(ffprobe, mkv_pfad)
-        kompatible = [s["index"] for s in alle_audio if s["codec"] != "truehd"]
-        if kompatible:
-            audio_indizes = kompatible
-            if len(kompatible) < len(alle_audio):
-                text = t("p5p8.truehd_excluded",
-                         anzahl=len(alle_audio) - len(kompatible))
-                log_q.put(("WARN", text))
-                log_zeilen.append(_bereinige_log(text))
-        else:
-            # Es gibt gar keine MP4-taugliche Spur -> alle mappen und warnen.
-            # Vorher wurde hier "n Spuren ausgelassen" gemeldet, obwohl keine
-            # ausgelassen wurde – die Meldung führte bei der Fehlersuche in die Irre.
-            audio_indizes = [s["index"] for s in alle_audio]
-            if alle_audio:
-                text = t("p5p8.truehd_only")
-                log_q.put(("WARN", text))
-                log_zeilen.append(_bereinige_log(text))
+        gemappt3, rettung3 = plane_audio_spuren(alle_audio)
+        ausgelassen3 = len(alle_audio) - len(gemappt3)
+        if ausgelassen3:
+            text = t("p5p8.truehd_excluded", anzahl=ausgelassen3)
+            log_q.put(("WARN", text))
+            log_zeilen.append(_bereinige_log(text))
+        if rettung3:
+            text = t("remux.truehd_rettung",
+                     anzahl=len(rettung3), bitrate=EAC3_BITRATE)
+            log_q.put(("WARN", text))
+            log_zeilen.append(_bereinige_log(text))
 
         audio_maps = []
-        for idx in audio_indizes:
-            audio_maps += ["-map", f"1:{idx}"]
+        for s in gemappt3:
+            audio_maps += ["-map", f"1:{s['index']}"]
 
         # DTS ist im MP4-Container nur als mp4a/esds darstellbar; Hardware-Player
         # verweigern dann die GANZE Datei. Derselbe Fix wie in remux_zu_mp4().
-        audio_codec_args3 = []
-        if dts_zu_eac3:
-            gemappt3 = [s for s in alle_audio if s["index"] in audio_indizes]
-            audio_codec_args3, anzahl_dts3 = dts_audio_argumente(gemappt3)
-            if anzahl_dts3:
-                text = t("remux.dts_zu_eac3", anzahl=anzahl_dts3, bitrate=EAC3_BITRATE)
-                log_q.put(("INFO", text))
-                log_zeilen.append(_bereinige_log(text))
+        audio_codec_args3, anzahl_dts3 = dts_audio_argumente(
+            gemappt3, wandel_indizes=rettung3, dts_wandeln=dts_zu_eac3)
+        if anzahl_dts3:
+            text = t("remux.dts_zu_eac3", anzahl=anzahl_dts3, bitrate=EAC3_BITRATE)
+            log_q.put(("INFO", text))
+            log_zeilen.append(_bereinige_log(text))
 
         # Anamorphe Quelle auch hier normalisieren (siehe anamorph_argumente)
         geometrie3 = ermittle_video_geometrie(ffprobe, mkv_pfad)
@@ -573,27 +565,23 @@ def konvertiere_dv_p7_zu_p8(
         melde("INFO", "p7p8.step3_start", mp4=mp4_pfad.name)
 
         alle_audio = ermittle_audio_streams(ffprobe, mkv_pfad)
-        kompatibel = [s for s in alle_audio if s["codec"] != "truehd"]
-        if kompatibel:
-            gemappt = kompatibel
-            if len(kompatibel) < len(alle_audio):
-                melde("WARN", "p5p8.truehd_excluded",
-                      anzahl=len(alle_audio) - len(kompatibel))
-        else:
-            gemappt = alle_audio
-            if alle_audio:
-                melde("WARN", "p5p8.truehd_only")
+        gemappt, rettung = plane_audio_spuren(alle_audio)
+        ausgelassen = len(alle_audio) - len(gemappt)
+        if ausgelassen:
+            melde("WARN", "p5p8.truehd_excluded", anzahl=ausgelassen)
+        if rettung:
+            melde("WARN", "remux.truehd_rettung",
+                  anzahl=len(rettung), bitrate=EAC3_BITRATE)
 
         audio_maps = []
         for s in gemappt:
             audio_maps += ["-map", f"1:{s['index']}"]
 
-        audio_codec_args = []
-        if dts_zu_eac3:
-            audio_codec_args, anzahl_dts = dts_audio_argumente(gemappt)
-            if anzahl_dts:
-                melde("INFO", "remux.dts_zu_eac3",
-                      anzahl=anzahl_dts, bitrate=EAC3_BITRATE)
+        audio_codec_args, anzahl_dts = dts_audio_argumente(
+            gemappt, wandel_indizes=rettung, dts_wandeln=dts_zu_eac3)
+        if anzahl_dts:
+            melde("INFO", "remux.dts_zu_eac3",
+                  anzahl=anzahl_dts, bitrate=EAC3_BITRATE)
 
         anamorph, anamorph_status = anamorph_argumente(geometrie)
         if anamorph_status:
@@ -1011,10 +999,48 @@ def anamorph_argumente(geometrie: dict) -> tuple:
     return ["-aspect", f"{breite // teiler}:{hoehe // teiler}"], "fix"
 
 
-def dts_audio_argumente(audio_streams: list) -> tuple:
+def plane_audio_spuren(alle_audio: list) -> tuple:
+    """
+    Entscheidet, welche Tonspuren in die MP4 kommen.
+
+    TrueHD fliegt grundsätzlich raus – im MP4-Container ist es experimentell
+    und wird von Hardware-Playern (LG TV, Jellyfin) nicht abgespielt. Die
+    AUSNAHME ist der Rettungsfall: verlöre eine Sprache dadurch ihre letzte
+    Tonspur, wird genau EINE TrueHD-Spur dieser Sprache behalten, und der
+    Aufrufer MUSS sie nach E-AC3 wandeln (ffmpeg kann kein Atmos/JOC
+    encodieren – der Objektton geht verloren, der Kanalton bleibt als 5.1).
+
+    Rückgabe: (gemappte_streams, rettungs_indizes)
+      gemappte_streams  – Streams in Mapping-Reihenfolge (kompatible zuerst,
+                          dann die geretteten TrueHD-Spuren)
+      rettungs_indizes  – set der Quell-Indizes, die zu wandeln sind; an
+                          dts_audio_argumente als wandel_indizes durchreichen
+    """
+    kompatibel = [s for s in alle_audio if s.get("codec") != "truehd"]
+    versorgt   = {s.get("sprache") or "und" for s in kompatibel}
+    rettung, schon_gerettet = [], set()
+    for s in alle_audio:
+        if s.get("codec") != "truehd":
+            continue
+        sprache = s.get("sprache") or "und"
+        if sprache not in versorgt and sprache not in schon_gerettet:
+            rettung.append(s)
+            schon_gerettet.add(sprache)
+    return kompatibel + rettung, {s["index"] for s in rettung}
+
+
+def dts_audio_argumente(audio_streams: list,
+                        wandel_indizes: "set | frozenset" = frozenset(),
+                        dts_wandeln: bool = True) -> tuple:
     """
     Pro-Spur-Audioargumente, die DTS nach E-AC3 wandeln und alles andere
     unverändert kopieren.
+
+    wandel_indizes: Quell-Indizes, die UNABHÄNGIG vom Codec nach E-AC3
+    gewandelt werden (die TrueHD-Rettungsspuren aus plane_audio_spuren).
+    dts_wandeln: False = DTS in Ruhe lassen (nur die wandel_indizes wandeln).
+    Die zurückgegebene Anzahl zählt weiterhin NUR gewandelte DTS-Spuren –
+    die Rettungsspuren meldet der Aufrufer selbst.
 
     Hintergrund: ffmpeg kann DTS im MP4-Container ausschließlich als
     mp4a-Sample-Entry mit esds (objectTypeIndication 0xA9) schreiben – ein
@@ -1025,19 +1051,23 @@ def dts_audio_argumente(audio_streams: list) -> tuple:
     läuft; das Video bleibt dabei unangetastet.
 
     audio_streams: Liste in der Reihenfolge, in der die Spuren gemappt werden.
-    Rückgabe: (argumente, anzahl_gewandelter_spuren).
+    Rückgabe: (argumente, anzahl_gewandelter_dts_spuren).
     """
-    if not any(s.get("codec") == "dts" for s in audio_streams):
+    dts_dabei = dts_wandeln and any(s.get("codec") == "dts"
+                                    for s in audio_streams)
+    if not dts_dabei and not wandel_indizes:
         return [], 0
 
     argumente, gewandelt = [], 0
     for n, s in enumerate(audio_streams):
-        if s.get("codec") == "dts":
+        ist_dts = dts_wandeln and s.get("codec") == "dts"
+        if ist_dts or s.get("index") in wandel_indizes:
             argumente += [f"-c:a:{n}", "eac3", f"-b:a:{n}", EAC3_BITRATE]
-            # E-AC3 kann höchstens 5.1 – 7.1-Quellen heruntermischen
+            # E-AC3 kann höchstens 5.1 – 7.1-Quellen (TrueHD-Atmos!) heruntermischen
             if int(s.get("kanaele") or 2) > 6:
                 argumente += [f"-ac:a:{n}", "6"]
-            gewandelt += 1
+            if ist_dts:
+                gewandelt += 1
         else:
             argumente += [f"-c:a:{n}", "copy"]
     return argumente, gewandelt
@@ -1082,12 +1112,34 @@ def remux_zu_mp4(ffmpeg: Path, mkv_pfad: Path, mp4_pfad: Path,
 
     # DTS ist im MP4-Container nur als mp4a/esds darstellbar und wird von
     # Hardware-Playern nicht erkannt → auf Wunsch nach E-AC3 wandeln.
+    # TrueHD wird hier gleich mitgeplant (plane_audio_spuren): raus, außer
+    # eine Sprache verlöre ihre letzte Spur – dann E-AC3-Rettung. So scheitert
+    # der erste ffmpeg-Lauf gar nicht erst; der TrueHD-Retry weiter unten
+    # bleibt nur als Netz für Läufe ohne ffprobe.
     audio_codec_args = []
-    if dts_zu_eac3 and ffprobe_pfad:
+    if ffprobe_pfad:
         alle_audio = ermittle_audio_streams(ffprobe_pfad, mkv_pfad)
-        gemappt = ([s for s in alle_audio if s["index"] in audio_indices]
-                   if audio_indices is not None else alle_audio)
-        audio_codec_args, anzahl_dts = dts_audio_argumente(gemappt)
+        if audio_indices is not None:
+            gemappt, rettung = ([s for s in alle_audio
+                                 if s["index"] in audio_indices], set())
+        else:
+            gemappt, rettung = plane_audio_spuren(alle_audio)
+            if len(gemappt) < len(alle_audio) or rettung:
+                audio_maps = []
+                for s in gemappt:
+                    audio_maps += ["-map", f"0:{s['index']}"]
+                ausgelassen = len(alle_audio) - len(gemappt)
+                if ausgelassen:
+                    text = t("p5p8.truehd_excluded", anzahl=ausgelassen)
+                    log_q.put(("WARN", text))
+                    log_zeilen.append(_bereinige_log(text))
+                if rettung:
+                    text = t("remux.truehd_rettung",
+                             anzahl=len(rettung), bitrate=EAC3_BITRATE)
+                    log_q.put(("WARN", text))
+                    log_zeilen.append(_bereinige_log(text))
+        audio_codec_args, anzahl_dts = dts_audio_argumente(
+            gemappt, wandel_indizes=rettung, dts_wandeln=dts_zu_eac3)
         if anzahl_dts:
             text = t("remux.dts_zu_eac3", anzahl=anzahl_dts, bitrate=EAC3_BITRATE)
             log_q.put(("INFO", text))

@@ -1,8 +1,21 @@
 """
-dv_remux_gui.py  v5.12.1
+dv_remux_gui.py  v5.13.0
 ========================
 GUI tool: Dolby Vision MKV → MP4 remux + SRT subtitle extraction
 For Jellyfin / LG TV
+
+New in v5.13.0:
+  • TrueHD rescue: TrueHD tracks are still dropped (not playable in MP4),
+    but if that would leave a language without any audio track, exactly one
+    TrueHD track of that language is kept and converted to E-AC3 640k
+    instead. ffmpeg cannot encode Atmos/JOC, so object audio is lost; the
+    5.1 channel bed survives (7.1 sources are downmixed - E-AC3 caps at 5.1).
+    Applies to the normal remux and both DV conversion paths
+    (plane_audio_spuren in pipeline.py). E-AC3 Atmos sources are unaffected:
+    they are stream-copied and keep their Atmos metadata.
+  • remux_zu_mp4() now plans the audio layout up front when ffprobe is
+    available, instead of letting the first ffmpeg run fail on TrueHD and
+    retrying; the old retry stays as a safety net for runs without ffprobe.
 
 New in v5.12.1:
   • Fixed the Profile 7 → 8.1 conversion, which silently did nothing.

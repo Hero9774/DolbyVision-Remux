@@ -65,6 +65,7 @@
   "remux.running": "  ▶  Remux: {mkv} → {mp4}",
   "remux.anamorph_fix": "  ℹ  Anamorphic source ({breite}x{hoehe}, SAR {sar}) – normalizing to square pixels (no re-encode).",
   "remux.anamorph_zu_stark": "  ⚠  Anamorphic source ({breite}x{hoehe}, SAR {sar}) – left unchanged (correcting it would distort the picture). Jellyfin will transcode it.",
+  "remux.truehd_rettung": "  ⚠️  {anzahl} TrueHD track(s) with no other track in their language → E-AC3 {bitrate} (rescue; any Atmos object audio is lost, the 5.1 channel bed survives)",
   "remux.dts_zu_eac3": "  ℹ  Converting {anzahl} DTS track(s) to E-AC3 {bitrate} (DTS is not player-friendly inside MP4); video stays untouched.",
   "remux.av1_detected": "  ℹ  AV1 video (DV profile 10) detected – omitting hvc1 tag.",
   "remux.p5_nativ": "  ℹ  DV profile 5 (IPT-PQ-C2) – sample entry dvh1 instead of hvc1, no HDR10 fallback.",
