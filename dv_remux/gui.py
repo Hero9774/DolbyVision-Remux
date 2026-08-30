@@ -1056,7 +1056,11 @@ class App(tk.Tk):
             self.btn_log.configure(state="normal" if log_pfad else "disabled")
             ok  = stats["remuxed"]
             err = stats["fehler"]
-            farbe = self.GREEN if err == 0 else self.YELLOW
+            # Auffaellige Laengen (siehe pruefe_remux_plausibel) faerben den
+            # Status gelb, auch wenn kein einziger Lauf mit Fehler endete –
+            # sonst steht "0 Fehler" in Gruen ueber einer kaputten Datei.
+            auffaellig = stats.get("auffaellig", 0)
+            farbe = self.GREEN if err == 0 and auffaellig == 0 else self.YELLOW
             self.status_lbl.configure(
                 text=t("gui.status_done", ok=ok, err=err), fg=farbe)
             log_name = log_pfad.name if log_pfad else "—"

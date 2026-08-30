@@ -72,6 +72,38 @@ Subprocess-Wrapper im Stil von `dv_remux/gui.py` mit Plan-Editor
 (MACHEN/AKTION direkt in der Tabelle umschalten). DV-Quellen werden nie
 neu kodiert, nur der Ton wird angefasst.
 
+- **Das Ziel ist immer `.mkv`** – auch bei `aktion="ton"`. Eine schon vom
+  Remux-Teil erzeugte DV-MP4 würde damit wieder zur MKV, und weil
+  `finde_originale()` nur über den **Namensstamm** zuordnet (Endung beliebig
+  aus `VIDEO_ENDUNGEN`), ersetzt die `.mkv` beim Zurückschieben die `.mp4`
+  und das Original wird gelöscht bzw. gesichert. Dagegen sperrt
+  `nur_umpacken()`: MP4-Quelle + reiner Ton-Lauf + `ton_ersparnis <= 0` →
+  `MACHEN=nein` im Plan **und** harter Skip im `--run`, damit ein
+  Umschalten im Plan-Editor die Sperre nicht aushebelt. Ein bewusst
+  eingetragenes `ton+video` läuft weiter. Die DV-Signalisierung selbst
+  übersteht MP4→MKV übrigens (ffmpeg 9.0 reicht den DOVI-Record beim Copy
+  vollständig durch, an einem Fragment per ffprobe geprüft) – gesperrt wird
+  wegen des Containerwechsels und der gelöschten Quelle, nicht wegen
+  DV-Verlust.
+- **Die NFO wird beim Zurückschieben nachgezogen**, nicht beim `--run`:
+  solange die neue Datei in `Y:\_slim` liegt, ist die NFO neben dem Original
+  ja korrekt. `aktualisiere_nfo()` in `Filme_verkleinern.py` (eigene Funktion,
+  **kein** Import aus `dv_remux/pipeline.py` – die dortige lässt Audio und
+  Video ausdrücklich unangetastet und baut `<subtitle>` aus externen SRTs neu)
+  schreibt `original_filename`, `<video>` und **alle `<audio>`-Einträge neu**
+  (der Lauf wirft Spuren weg und wandelt TrueHD/DTS-MA nach E-AC3) und
+  entfernt `<data>`. `<subtitle>` bleibt bewusst stehen, dort führt der
+  Remux-Lauf die externen `.srt` – ein Neuaufbau würde die löschen. Backup
+  nach `<name>.nfo.vor_slim.bak`, damit das `movie.nfo.bak` des Remux-Laufs
+  erhalten bleibt. `finde_nfo()` nimmt `movie.nfo` nur, wenn höchstens **eine**
+  Videodatei im Ordner liegt. Abschalten: `--keine-nfo`.
+- **AC-4 kann ffmpeg 9.0 nicht anfassen.** `-codecs` zeigt `..A.L. ac4`,
+  also leere Decode- *und* Encode-Felder; `-h encoder=ac4` meldet „no
+  encoders available". Es gibt keine freie AC-4-Bibliothek (Dolby-Lizenz),
+  weder zum Kodieren noch zum Dekodieren – solche Spuren sind nur
+  kopierbar (`NUR_KOPIERBAR`, geprüft in `darf_umwandeln()` vor
+  `ist_verlustfrei()`).
+
 ## Dolby-Vision-Box und anamorphe Quellen (Stolperfallen)
 
 - **Es gibt zwei Boxnamen für denselben Record.** Nach der Dolby-ISOBMFF-Spec
@@ -166,6 +198,38 @@ Hauptfensters (`remuxed`/`fehler`) und die des Konverters
   `ffbin` – keine eigenen Pfad-Config-Keys anlegen
 - Eigene Config-Keys nur mit Präfix `konv_`; `App._config_dict()` baut auf
   `self.cfg` auf, damit die Keys des jeweils anderen Fensters erhalten bleiben
+
+## Plausibilitätsprüfung nach dem Remux (seit v5.12.0)
+
+**ffmpeg kann eine unvollständige Datei schreiben und trotzdem mit Returncode 0
+enden.** Real beobachtet am Harry-Potter-Lauf 30.08.2026: fünf MP4s hatten
+Tonspuren, die 13 bis 95 Minuten vor dem Bildende aufhörten, eine hatte nur
+17 von 161 Minuten Video – das Log meldete acht Mal „Remux erfolgreich".
+Deshalb prüft `pruefe_remux_plausibel()` (pipeline.py) nach jedem Remux die
+Längen; aufgerufen wird sie in allen drei Workern direkt vor `erfolg = remux_ok`,
+also auch im Profil-7-Zweig.
+
+- Verglichen wird gegen **zwei** Bezugsgrößen: Video der MP4 gegen die
+  Containerdauer der Quelle (erkennt abgebrochene Läufe), Ton der MP4 gegen das
+  Video **derselben** MP4 (erkennt fehlende Tonspuren, ohne die Quelle zu
+  brauchen). Toleranz `DAUER_TOLERANZ_S` = 5 s.
+- **Untertitel werden bewusst nicht geprüft** – die letzte Zeile eines Films
+  liegt regelmäßig Minuten vor dem Abspann, das ist kein Fehler.
+- Die Dauern liefert `ermittle_spurdauern()` (mkv_analyse.py) mit einem
+  ffprobe-Aufruf aus dem Header. MP4 trägt die Dauer je Spur im moov (Feld
+  `duration`); **MKV kennt dieses Feld pro Spur nicht** – dort schreibt
+  mkvmerge sie als Stream-Tag `DURATION` (`"01:00:46.586000000"`), Fallback in
+  `_dauer_aus_tag()`.
+- Ein Treffer ist eine **WARNUNG**, kein Fehler: die MP4 bleibt liegen und wird
+  nicht gelöscht. Bei einer kaputten Quelle würde ein erneuter Lauf ohnehin
+  wieder dasselbe Ergebnis liefern. Gezählt wird in `stats["auffaellig"]`;
+  die GUI färbt den Abschluss-Status dann gelb statt grün.
+
+Verwandte Härtung in `mache_faststart_und_ftyp()`: die mdat-Kopierschleife
+brach bei vorzeitigem EOF still ab (`if not chunk: break`), schob die
+abgeschnittene Temp-Datei per `os.replace()` über das Original und gab
+trotzdem `True` zurück. Jetzt wirft sie stattdessen – der except-Zweig räumt
+auf und faststart meldet sauber `False`.
 
 ## Sicherungsordner wird nie mitgescannt
 

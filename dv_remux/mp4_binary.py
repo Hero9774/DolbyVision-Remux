@@ -315,6 +315,16 @@ def mache_faststart_und_ftyp(mp4_pfad: Path) -> bool:
                         break
                     fout.write(chunk)
                     verbleibend -= len(chunk)
+                # Ein vorzeitiges EOF darf NICHT stillschweigend durchgehen:
+                # os.replace() unten würde die abgeschnittene Kopie über das
+                # Original schieben und die Funktion trotzdem True melden – im
+                # Log stünde "faststart OK" über einem halben Film. Die
+                # Exception landet im except-Zweig, der die Temp-Datei
+                # aufräumt, und faststart meldet sauber False.
+                if verbleibend > 0:
+                    raise IOError(
+                        f"mdat unvollständig: {verbleibend} von {mdat_sz} Byte "
+                        f"fehlen (Quelldatei kürzer als ihr mdat-Header angibt)")
 
             # os.replace() ersetzt atomar – kein Zeitfenster, in dem die Datei
             # NUR als Temp-Kopie existiert. Ein unlink()+rename() würde bei

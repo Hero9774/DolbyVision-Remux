@@ -19,6 +19,7 @@ from dv_remux.dateioperationen import (
 )
 from dv_remux.pipeline import (
     konvertiere_dv_p7_zu_p8, remux_zu_mp4, extrahiere_untertitel,
+    pruefe_remux_plausibel,
     aktualisiere_nfo, rollback_session, schreibe_log_datei,
 )
 
@@ -74,6 +75,8 @@ def _zusammenfassung(log, stats: dict, simulation: bool, suffix: str) -> None:
     log("OK",   t("worker.summary_remuxed", anzahl=stats['remuxed']))
     log("SKIP", t("worker.summary_skipped", anzahl=stats['uebersprungen']))
     log("ERR",  t("worker.summary_errors", anzahl=stats['fehler']))
+    if stats.get("auffaellig"):
+        log("WARN", t("worker.summary_suspicious", anzahl=stats['auffaellig']))
     log("HEAD", f"{'='*55}")
     if simulation:
         log("SIM", t("worker.summary_sim_note"))
@@ -97,7 +100,8 @@ def _worker_rahmen(impl, suffix: str, simulation: bool,
     nur in der GUI.
     """
     log_zeilen = []
-    stats = {"gefunden": 0, "remuxed": 0, "uebersprungen": 0, "fehler": 0}
+    stats = {"gefunden": 0, "remuxed": 0, "uebersprungen": 0, "fehler": 0,
+             "auffaellig": 0}
 
     def log(typ: str, text: str):
         log_q.put((typ, text))
@@ -336,6 +340,12 @@ def _verarbeite_serien_impl(
                                     arbeits_mp4, log_q, log_zeilen, simulation,
                                     dv_profil=5 if ist_p5 else 8,
                                     compat_id=0 if ist_p5 else 1)
+
+                        # Plausibilitaet: ffmpeg kann eine unvollstaendige Datei mit
+                        # Returncode 0 hinterlassen – siehe pruefe_remux_plausibel().
+                        if remux_ok and not simulation and not pruefe_remux_plausibel(
+                                ffprobe, arbeits_mkv, arbeits_mp4, log_q, log_zeilen):
+                            stats["auffaellig"] += 1
 
                         erfolg = remux_ok
                         if remux_ok and lokal_aktiv:
@@ -612,6 +622,12 @@ def _verarbeite_sammlung_impl(
                             dv_profil=5 if ist_p5 else 8,
                             compat_id=0 if ist_p5 else 1)
 
+                # Plausibilitaet: ffmpeg kann eine unvollstaendige Datei mit
+                # Returncode 0 hinterlassen – siehe pruefe_remux_plausibel().
+                if remux_ok and not simulation and not pruefe_remux_plausibel(
+                        ffprobe, arbeits_mkv, arbeits_mp4, log_q, log_zeilen):
+                    stats["auffaellig"] += 1
+
                 erfolg = remux_ok
                 if remux_ok and lokal_aktiv:
                     erfolg = kopiere_mit_fortschritt(
@@ -881,6 +897,12 @@ def _verarbeite_einzelordner_impl(
                         arbeits_mp4, log_q, log_zeilen, simulation,
                         dv_profil=5 if ist_p5 else 8,
                         compat_id=0 if ist_p5 else 1)
+
+            # Plausibilitaet: ffmpeg kann eine unvollstaendige Datei mit
+            # Returncode 0 hinterlassen – siehe pruefe_remux_plausibel().
+            if remux_ok and not simulation and not pruefe_remux_plausibel(
+                    ffprobe, arbeits_mkv, arbeits_mp4, log_q, log_zeilen):
+                stats["auffaellig"] += 1
 
             erfolg = remux_ok
             if remux_ok and lokal_aktiv:

@@ -326,3 +326,76 @@ def ermittle_dv_profil(ffprobe: Path, mkv_pfad: Path) -> tuple:
         return dv_profil, farb_matrix
     except Exception:
         return None, None
+
+
+def _dauer_aus_tag(text) -> float:
+    """
+    Zeitstempel aus einem Matroska-DURATION-Tag in Sekunden umrechnen.
+    Format: "01:00:46.586000000" → 3646.586. Gibt None zurück, wenn der Wert
+    fehlt oder nicht diesem Muster folgt.
+    """
+    if not text:
+        return None
+    try:
+        stunden, minuten, sekunden = str(text).split(":")
+        return int(stunden) * 3600 + int(minuten) * 60 + float(sekunden)
+    except (ValueError, AttributeError):
+        return None
+
+
+def ermittle_spurdauern(ffprobe: Path, pfad: Path) -> dict:
+    """
+    Container- und Spurdauern einer Datei ermitteln (ein einziger ffprobe-Aufruf,
+    liest nur den Header – auch bei 70-GB-Dateien in Sekundenbruchteilen).
+
+    Rückgabe:
+        {"container": float|None,
+         "video":     float|None,
+         "audio":     [{"index": int, "sprache": str, "dauer": float|None}, ...]}
+
+    Warum zwei Quellen für die Dauer: MP4 trägt die Dauer jeder Spur im moov,
+    dort steht sie immer im Feld 'duration'. MKV kennt dieses Feld pro Spur
+    nicht – dort schreibt mkvmerge sie als Tag 'DURATION' in den Stream. Fehlt
+    beides, bleibt der Wert None und der Aufrufer überspringt diese Spur.
+    """
+    leer = {"container": None, "video": None, "audio": []}
+    befehl = [
+        str(ffprobe), "-v", "quiet", "-print_format", "json",
+        "-show_format", "-show_streams", str(pfad)
+    ]
+    try:
+        erg = subprocess.run(befehl, capture_output=True, text=True,
+                             encoding="utf-8", errors="replace",
+                             check=True, timeout=120)
+        daten = json.loads(erg.stdout)
+    except Exception:
+        return leer
+
+    def _dauer(stream: dict):
+        roh = stream.get("duration")
+        if roh is not None:
+            try:
+                return float(roh)
+            except (TypeError, ValueError):
+                pass
+        return _dauer_aus_tag(stream.get("tags", {}).get("DURATION"))
+
+    ergebnis = {"container": None, "video": None, "audio": []}
+    try:
+        ergebnis["container"] = float(daten.get("format", {}).get("duration"))
+    except (TypeError, ValueError):
+        pass
+
+    for stream in daten.get("streams", []):
+        typ = stream.get("codec_type")
+        if typ == "video" and ergebnis["video"] is None:
+            # Nur der erste Videostream zählt – ein eingebettetes Cover-Bild
+            # (MJPEG) wird von ffprobe ebenfalls als "video" gemeldet.
+            ergebnis["video"] = _dauer(stream)
+        elif typ == "audio":
+            ergebnis["audio"].append({
+                "index":   stream.get("index", "?"),
+                "sprache": stream.get("tags", {}).get("language", "und"),
+                "dauer":   _dauer(stream),
+            })
+    return ergebnis

@@ -40,3 +40,7 @@ Desktop.ini
 # Drittanbieter-Binaries (manuell herunterladen, siehe README)
 tools/dovi_tool.exe
 tools/dovi_tool
+# Persoenliche Laufdaten und lokale Konfiguration.
+# Im Repo bleibt nur die Vorlage dv_remux_config.example.json.
+Berichte/
+config/

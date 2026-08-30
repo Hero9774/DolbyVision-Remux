@@ -13,8 +13,8 @@ from pathlib import Path
 
 from dv_remux.konstanten import LOG_ORDNER, TEXT_CODECS, VERSION
 from dv_remux.sprache import t, _bereinige_log
-from dv_remux.mkv_analyse import (ermittle_audio_streams, ermittle_video_codec,
-                                  ermittle_video_geometrie)
+from dv_remux.mkv_analyse import (ermittle_audio_streams, ermittle_spurdauern,
+                                  ermittle_video_codec, ermittle_video_geometrie)
 from dv_remux.mp4_binary import (_berechne_dv_level, _dvcc_vorhanden,
                                  injiziere_dvcc_box, mache_faststart_und_ftyp)
 
@@ -1239,6 +1239,92 @@ def remux_zu_mp4(ffmpeg: Path, mkv_pfad: Path, mp4_pfad: Path,
         if proc is not None and proc.poll() is None:
             proc.terminate()
             proc.wait()
+
+# Zulässige Abweichung beim Längenvergleich Quelle <-> fertige MP4.
+# Ein paar Sekunden sind normal: die letzte Tonspur endet oft ein bis zwei
+# Frames vor dem Bild, und E-AC3-Frames sind 32 ms lang, lassen sich also
+# nicht bildgenau abschneiden.
+DAUER_TOLERANZ_S = 5.0
+
+
+def pruefe_remux_plausibel(ffprobe: Path, quell_pfad: Path, mp4_pfad: Path,
+                           log_q: queue.Queue, log_zeilen: list) -> bool:
+    """
+    Prüft nach dem Remux, ob die fertige MP4 wirklich so lang ist wie die Quelle
+    und ob jede Tonspur bis zum Ende des Films reicht.
+
+    Hintergrund: ffmpeg kann eine unvollständige Datei schreiben und trotzdem
+    mit Returncode 0 enden – z. B. wenn die Quelle eine abgeschnittene Tonspur
+    enthält oder der Schreibvorgang vorzeitig endet. Ohne diese Prüfung meldet
+    das Tool dann "Remux erfolgreich", und der Fehler fällt erst beim Ansehen
+    des Films auf.
+
+    Verglichen wird bewusst gegen zwei verschiedene Bezugsgrößen:
+      * Video der MP4  gegen die Dauer der Quelle  -> erkennt abgebrochene Läufe
+      * Ton der MP4    gegen das Video der MP4     -> erkennt fehlende Tonspuren
+        (dafür wird die Quelle nicht gebraucht: ein Film, dessen Ton eine Stunde
+        vor dem Bild endet, ist in jedem Fall kaputt)
+
+    Untertitel werden absichtlich NICHT geprüft: die letzte Zeile eines Films
+    liegt regelmäßig Minuten vor dem Abspann, das ist kein Fehler.
+
+    Gibt True zurück, wenn alles plausibel ist.
+    """
+    def melde(typ: str, key: str, **kwargs) -> None:
+        text = "  " + t(key, **kwargs)
+        log_q.put((typ, text))
+        log_zeilen.append(_bereinige_log(text))
+
+    ziel   = ermittle_spurdauern(ffprobe, mp4_pfad)
+    quelle = ermittle_spurdauern(ffprobe, quell_pfad)
+
+    video_ziel = ziel["video"]
+    if not video_ziel:
+        # Ohne Videodauer lässt sich nichts vergleichen (defekte oder von
+        # ffprobe nicht lesbare Datei) – das ist selbst schon ein Warnsignal.
+        melde("WARN", "pruef.nicht_lesbar", datei=mp4_pfad.name)
+        return False
+
+    in_ordnung = True
+
+    # ── Video: fertige MP4 gegen die Quelle ───────────────────────────────
+    video_quelle = quelle["container"] or quelle["video"]
+    if video_quelle and video_quelle - video_ziel > DAUER_TOLERANZ_S:
+        melde("WARN", "pruef.video_kurz",
+              ist=_hms(video_ziel), soll=_hms(video_quelle))
+        in_ordnung = False
+
+    # ── Ton: jede Spur der MP4 gegen das Video der MP4 ────────────────────
+    if not ziel["audio"]:
+        if quelle["audio"]:
+            melde("WARN", "pruef.audio_fehlt")
+            in_ordnung = False
+    else:
+        # Für den Hinweistext: war die Spur schon in der Quelle zu kurz?
+        quell_dauern = [s["dauer"] for s in quelle["audio"]]
+        for nummer, spur in enumerate(ziel["audio"]):
+            dauer = spur["dauer"]
+            if dauer is None or video_ziel - dauer <= DAUER_TOLERANZ_S:
+                continue
+            melde("WARN", "pruef.audio_kurz",
+                  sprache=spur["sprache"], ist=_hms(dauer), soll=_hms(video_ziel))
+            quell_dauer = quell_dauern[nummer] if nummer < len(quell_dauern) else None
+            if quell_dauer is not None and video_ziel - quell_dauer > DAUER_TOLERANZ_S:
+                melde("WARN", "pruef.quelle_schon_kurz",
+                      datei=quell_pfad.name, ist=_hms(quell_dauer))
+            in_ordnung = False
+
+    if in_ordnung:
+        melde("OK", "pruef.ok", dauer=_hms(video_ziel),
+              spuren=len(ziel["audio"]))
+    return in_ordnung
+
+
+def _hms(sekunden: float) -> str:
+    """Sekunden als h:mm:ss darstellen (für die Prüfmeldungen)."""
+    sekunden = int(round(sekunden or 0))
+    return f"{sekunden // 3600}:{sekunden % 3600 // 60:02d}:{sekunden % 60:02d}"
+
 
 def schreibe_log_datei(log_zeilen: list, simulation: bool) -> Path:
     """Log-Datei im logs/-Ordner speichern."""

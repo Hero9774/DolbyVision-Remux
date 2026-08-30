@@ -445,5 +445,12 @@
   "p7p8.step4_failed": "  ❌ [4/5] dvvC-Box konnte nicht injiziert werden.",
   "p7p8.step5_start": "  🔬  [5/5] faststart: moov vor mdat verschieben …",
   "p7p8.step5_ok": "     ✅ MP4 fertig (DV P8.1, dvvC, faststart, mp42)",
-  "p7p8.step5_warn": "  ⚠  [5/5] faststart fehlgeschlagen (kein freier Speicher?). MP4 trotzdem nutzbar."
+  "p7p8.step5_warn": "  ⚠  [5/5] faststart fehlgeschlagen (kein freier Speicher?). MP4 trotzdem nutzbar.",
+  "pruef.ok": "  ✅ Längen geprüft: {dauer}, {spuren} Tonspur(en) vollständig",
+  "pruef.video_kurz": "  ⚠️  Das Video der MP4 endet bei {ist} statt bei {soll} – der Remux ist unvollständig (Plattenplatz? Abbruch?). Datei nicht verwenden.",
+  "pruef.audio_kurz": "  ⚠️  Tonspur [{sprache}] endet bei {ist}, das Bild läuft bis {soll} – ab dort ist der Film stumm.",
+  "pruef.quelle_schon_kurz": "     ℹ  Ursache liegt in der Quelle: {datei} enthält selbst nur Ton bis {ist}. Neu-Remuxen hilft nicht, die Datei muss neu beschafft werden.",
+  "pruef.audio_fehlt": "  ⚠️  Die MP4 enthält überhaupt keine Tonspur, die Quelle aber schon.",
+  "pruef.nicht_lesbar": "  ⚠️  {datei} lässt sich nicht auswerten – Längenprüfung nicht möglich.",
+  "worker.summary_suspicious": "  Auffällige Längen:      {anzahl}"
 }
