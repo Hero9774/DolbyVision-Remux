@@ -272,6 +272,44 @@ RPU-Konvertierung – dovi_tool bleibt nötig.
 
 `tools/dv_profil_scan.py` listet auf, welche Profile in einer Bibliothek vorkommen.
 
+### dovi_tool: `--edit-config` hebelt `-m` aus (seit v5.12.1 entschärft)
+
+**Sobald `--edit-config` gesetzt ist, ignoriert dovi_tool 2.3.3 den `-m`-Schalter
+der Kommandozeile** – ohne Meldung, mit Returncode 0, auch bei einer leeren
+Config `{}`. Der Modus muss deshalb **in die JSON**:
+`{"mode": 2, "add_cmv4_default_metadata": true}`.
+
+Gemessen an 4 s aus einer Profil-7-FEL-Quelle, jeweils `-m 2 convert --discard`:
+
+| Aufruf | `dovi_profile` im Ergebnis |
+|---|---|
+| ohne `--edit-config` | 8 ✔ |
+| `--edit-config '{"add_cmv4_default_metadata": true}'` | 7 (FEL) ✘ |
+| `--edit-config '{"mode": 2, "add_cmv4_default_metadata": true}'` | 8 ✔ |
+| `--edit-config '{}'` | 7 (FEL) ✘ |
+
+Der Enhancement-Layer wird dabei trotzdem verworfen, die Datei wird also
+kleiner und alles sieht richtig aus. Zurück bleibt eine MP4, deren dvvC-Box
+Profil 8.1 behauptet, während die RPU weiter einen Residual-Layer verlangt, den
+es in der Datei nicht mehr gibt. **Der LG G4 öffnet solche Dateien gar nicht.**
+So sind am 30.08.2026 vier Mission-Impossible-MP4s entstanden
+(Log `logs/dv_remux_RUN_20260830_135626.log`); Profil-8-Quellen im selben Lauf
+sind in Ordnung.
+
+Deshalb glaubt `konvertiere_dv_p7_zu_p8()` seit v5.12.1 weder dem Returncode
+noch der Dateigröße, sondern liest die RPU des Ergebnisses gegen:
+`rpu_ist_einlagig()` in `dv_remux/rpu_analyse.py` sucht die erste RPU-NAL
+(Typ 62) im Elementarstrom und prüft den Kopf. Ein Profil-8.1-Strom hat
+`disable_residual_flag = 1` und `el_spatial_resampling_filter_flag = 0`, ein
+Profil-7-FEL genau andersherum. Passt es nicht, bricht Schritt 2 hart ab.
+Die Funktion gibt `None` zurück, wenn sich das nicht ablesen lässt (keine RPU
+gefunden) – **`None` heißt „unbekannt", nicht „in Ordnung"** und führt nur zu
+einer Warnung.
+
+Prüfen von Hand geht so:
+`ffmpeg -t 4 -i x.mp4 -c copy -bsf:v hevc_mp4toannexb -f hevc x.hevc`, dann
+`dovi_tool extract-rpu x.hevc -o x.rpu && dovi_tool info -i x.rpu -f 0`.
+
 ## Verarbeitungs-Pipeline
 
 Der Worker `verarbeite_sammlung()` läuft in einem eigenen Thread und durchläuft für jeden Unterordner:

@@ -24,6 +24,15 @@ from pathlib import Path
 
 ENDUNGEN = {".mkv", ".mp4", ".m2ts", ".ts"}
 
+# rpu_analyse aus dem Paket nebenan: erlaubt die Konsistenzpruefung
+# "Container sagt Profil 8, aber ist die RPU wirklich Single-Layer?".
+# Liegt das Skript solo (ohne dv_remux/ daneben), faellt die Pruefung weg.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+try:
+    from dv_remux.rpu_analyse import rpu_ist_einlagig
+except Exception:
+    rpu_ist_einlagig = None
+
 PROFIL_INFO = {
     5:  "ICtCp/IPT-PQ – wird nativ durchgereicht (keine Konvertierung möglich)",
     7:  "Dual-Layer – Konvertierung nach 8.1 lohnt sich",
@@ -106,6 +115,38 @@ def dv_profil(ffprobe: Path, datei: Path):
     return None, None
 
 
+def rpu_passt_zu_profil8(ffmpeg: Path, datei: Path):
+    """
+    True/False/None: beschreibt die RPU im Stream wirklich Single-Layer?
+
+    Noetig, weil eine Datei mit Profil-8-Box eine unkonvertierte
+    Profil-7-RPU tragen kann (dovi_tool-Aufruf ins Leere gelaufen, oder
+    ffmpeg hat die Box beim Copy selbst herabgestuft). ffprobe liest nur
+    die Box - der Widerspruch faellt erst am Elementarstrom auf, und
+    Fernseher spielen solche Dateien gar nicht ab. None = nicht pruefbar.
+    """
+    if rpu_ist_einlagig is None:
+        return None
+    import tempfile
+    tmp = Path(tempfile.gettempdir()) / f"_dv_scan_rpu_{os.getpid()}.hevc"
+    try:
+        erg = subprocess.run(
+            [str(ffmpeg), "-v", "quiet", "-t", "4", "-i", str(datei),
+             "-map", "0:v:0", "-c", "copy", "-f", "hevc", "-y", str(tmp)],
+            capture_output=True, timeout=300)
+        if erg.returncode != 0:
+            return None
+        einlagig, _ = rpu_ist_einlagig(tmp)
+        return einlagig
+    except Exception:
+        return None
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -132,6 +173,7 @@ def main() -> int:
     print(f"{len(dateien)} Datei(en) unter {wurzel}\n")
     zaehler = Counter()
     treffer = []
+    defekte = []
 
     for i, datei in enumerate(dateien, 1):
         print(f"\r  prüfe {i}/{len(dateien)} …", end="", flush=True)
@@ -145,7 +187,11 @@ def main() -> int:
             zaehler["DV, Profil unklar"] += 1
             treffer.append((profil, compat, datei))
         else:
-            zaehler[f"Profil {profil}"] += 1
+            eintrag = f"Profil {profil}"
+            if profil == 8 and rpu_passt_zu_profil8(ffmpeg, datei) is False:
+                eintrag = "Profil 8 DEFEKT"
+                defekte.append(datei)
+            zaehler[eintrag] += 1
             treffer.append((profil, compat, datei))
     print("\r" + " " * 40 + "\r")
 
@@ -155,6 +201,8 @@ def main() -> int:
         zusatz = ""
         if name == "DV, Profil unklar":
             zusatz = "  – RPU im Stream gefunden, ffprobe meldet kein Profil"
+        elif name == "Profil 8 DEFEKT":
+            zusatz = "  – Box behauptet 8.1, RPU ist noch Dual-Layer: neu bauen!"
         elif name.startswith("Profil"):
             nummer = int(name.split()[1])
             zusatz = f"  – {PROFIL_INFO.get(nummer, 'unbekanntes Profil')}"
@@ -169,6 +217,14 @@ def main() -> int:
         print("Dazu dovi_tool in tools/ ablegen; das Remux-Tool erkennt sie dann selbst.")
     else:
         print("\nKein Profil-7-Material gefunden.")
+
+    if defekte:
+        print(f"\nDEFEKT ({len(defekte)}) – Container meldet Profil 8, "
+              "die RPU beschreibt noch Dual-Layer (Profil 7):")
+        for datei in defekte:
+            print(f"  {datei.relative_to(wurzel)}")
+        print("Fernseher spielen solche Dateien nicht ab. Reparieren laesst")
+        print("sich das nur aus der Original-MKV (Remux-Tool ab v5.12.1).")
 
     if args.csv:
         with open(args.csv, "w", newline="", encoding="utf-8") as f:

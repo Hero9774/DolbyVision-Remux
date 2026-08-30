@@ -17,6 +17,7 @@ from dv_remux.mkv_analyse import (ermittle_audio_streams, ermittle_spurdauern,
                                   ermittle_video_codec, ermittle_video_geometrie)
 from dv_remux.mp4_binary import (_berechne_dv_level, _dvcc_vorhanden,
                                  injiziere_dvcc_box, mache_faststart_und_ftyp)
+from dv_remux.rpu_analyse import rpu_ist_einlagig
 
 # Namensbestandteile, die HINTER dem Sprachcode einer SRT stehen können.
 # Werden beim Auslesen der Sprache für die NFO abgeschnitten.
@@ -134,10 +135,14 @@ def konvertiere_dv_p5_zu_p8(
 
         # CMv4.0-Editor-Config schreiben (dovi_tool ≥ 2.3.3); ältere Versionen
         # ignorieren unbekannte JSON-Keys ohne Fehler.
+        # "mode" MUSS mit in die Config: sobald --edit-config gesetzt ist,
+        # ignoriert dovi_tool 2.3.3 den -m-Schalter der Kommandozeile – ohne
+        # Meldung und mit Returncode 0 (siehe konvertiere_dv_p7_zu_p8).
         cmv4_aktiv = False
         try:
-            tmp_editor_cfg.write_text('{"add_cmv4_default_metadata": true}',
-                                      encoding="utf-8")
+            tmp_editor_cfg.write_text(
+                '{"mode": 3, "add_cmv4_default_metadata": true}',
+                encoding="utf-8")
             befehl2 = [str(dovi_tool),
                        "--edit-config", str(tmp_editor_cfg),
                        "-m", "3", "convert",
@@ -490,13 +495,24 @@ def konvertiere_dv_p7_zu_p8(
 
         # CMv4.0-Editor-Config (dovi_tool ≥ 2.3.3); ältere Versionen ignorieren
         # unbekannte JSON-Keys nicht immer – deshalb der Fallback unten.
+        #
+        # ACHTUNG: "mode" gehört MIT in die Config. Sobald --edit-config gesetzt
+        # ist, ignoriert dovi_tool 2.3.3 den -m-Schalter der Kommandozeile – ohne
+        # Meldung, mit Returncode 0, und der Enhancement-Layer wird trotzdem
+        # verworfen. Die RPU bleibt dann Profil 7 FEL, während die dvvC-Box in
+        # Schritt 4 Profil 8.1 behauptet. Genau so sind am 30.08.2026 vier MP4s
+        # entstanden, die der LG G4 gar nicht erst öffnet (nachgemessen: mit
+        # --edit-config ohne "mode" bleibt dovi_profile 7, mit "mode": 2 wird
+        # daraus 8 – auch eine leere Config {} hebelt -m aus). Das -m unten
+        # bleibt trotzdem stehen, für den Fallback ohne Editor-Config.
         basis = [str(dovi_tool)]
         rest  = ["-m", "2", "convert", "--discard",
                  str(tmp_hevc), "-o", str(tmp_hevc_p8)]
         cmv4_aktiv = False
         try:
-            tmp_editor_cfg.write_text('{"add_cmv4_default_metadata": true}',
-                                      encoding="utf-8")
+            tmp_editor_cfg.write_text(
+                '{"mode": 2, "add_cmv4_default_metadata": true}',
+                encoding="utf-8")
             befehl2 = basis + ["--edit-config", str(tmp_editor_cfg)] + rest
             cmv4_aktiv = True
         except Exception:
@@ -522,11 +538,26 @@ def konvertiere_dv_p7_zu_p8(
             cleanup()
             return False
 
+        # Returncode und Dateigröße beweisen nichts: dovi_tool wirft den
+        # Enhancement-Layer auch dann weg, wenn es die RPU unangetastet lässt.
+        # Nur der RPU-Kopf sagt, ob wirklich Single-Layer herauskam.
+        einlagig, rpu_kopf = rpu_ist_einlagig(tmp_hevc_p8)
+        if einlagig is False:
+            melde("ERR", "p7p8.rpu_nicht_konvertiert",
+                  residual=rpu_kopf.get("disable_residual_flag"),
+                  el_filter=rpu_kopf.get("el_spatial_resampling_filter_flag"))
+            cleanup()
+            return False
+
         gespart = (tmp_hevc.stat().st_size - tmp_hevc_p8.stat().st_size) / 1024 / 1024
         task_q.put({"sub_prog": 50})
         melde("OK", "p7p8.step2_ok",
               cmv4=t("p7p8.cmv4_suffix") if cmv4_aktiv else "",
               gespart=round(max(gespart, 0)))
+        if einlagig:
+            melde("OK", "p7p8.rpu_ok")
+        else:
+            melde("WARN", "p7p8.rpu_ungeprueft")
 
         if stopp_event and stopp_event.is_set():
             return abbruch()

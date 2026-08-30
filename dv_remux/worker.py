@@ -256,8 +256,16 @@ def _verarbeite_serien_impl(
                         ist_p7 = True
                         log("WARN", "  " + t("worker.p7_detected_converting", profil=dv_profil))
                     else:
-                        log("WARN", "  " + t("worker.p7_detected_no_tool", profil=dv_profil))
+                        # Ohne dovi_tool NICHT in den Standardremux fallen: ffmpeg stuft
+                        # die dvvC-Box beim MKV->MP4-Copy selbst auf 8.1 herunter, laesst die
+                        # RPU aber unangetastet Profil 7. Container und RPU widersprechen sich
+                        # dann, und der Fernseher startet die Datei gar nicht erst
+                        # (nachgewiesen am LG G4, 30./31.08.2026 - vier unbrauchbare MP4s).
+                        log("ERR", "  " + t("worker.p7_detected_no_tool", profil=dv_profil))
                         log("INFO", "      " + t("worker.p5_tool_hint"))
+                        stats["fehler"] += 1
+                        task_q.put({"schritt": t("worker.step_p7_no_tool"), "sub_prog": 0})
+                        continue
 
                 # Untertitel-Streams ermitteln (vor Remux)
                 streams = []
@@ -535,8 +543,16 @@ def _verarbeite_sammlung_impl(
                 ist_p7 = True
                 log("WARN", t("worker.p7_detected_converting", profil=dv_profil))
             else:
-                log("WARN", t("worker.p7_detected_no_tool", profil=dv_profil))
+                # Ohne dovi_tool NICHT in den Standardremux fallen: ffmpeg stuft
+                # die dvvC-Box beim MKV->MP4-Copy selbst auf 8.1 herunter, laesst die
+                # RPU aber unangetastet Profil 7. Container und RPU widersprechen sich
+                # dann, und der Fernseher startet die Datei gar nicht erst
+                # (nachgewiesen am LG G4, 30./31.08.2026 - vier unbrauchbare MP4s).
+                log("ERR", t("worker.p7_detected_no_tool", profil=dv_profil))
                 log("INFO", t("worker.p5_tool_hint"))
+                stats["fehler"] += 1
+                task_q.put({"schritt": t("worker.step_p7_no_tool"), "sub_prog": 0})
+                continue
 
         # 3. Untertitel-Streams ermitteln (vor Remux, für Einbettung + SRT)
         streams = []
@@ -809,8 +825,16 @@ def _verarbeite_einzelordner_impl(
             ist_p7 = True
             log("WARN", t("worker.p7_detected_converting", profil=dv_profil))
         else:
-            log("WARN", t("worker.p7_detected_no_tool", profil=dv_profil))
+            # Ohne dovi_tool NICHT in den Standardremux fallen: ffmpeg stuft
+            # die dvvC-Box beim MKV->MP4-Copy selbst auf 8.1 herunter, laesst die
+            # RPU aber unangetastet Profil 7. Container und RPU widersprechen sich
+            # dann, und der Fernseher startet die Datei gar nicht erst
+            # (nachgewiesen am LG G4, 30./31.08.2026 - vier unbrauchbare MP4s).
+            log("ERR", t("worker.p7_detected_no_tool", profil=dv_profil))
             log("INFO", t("worker.p5_tool_hint"))
+            stats["fehler"] += 1
+            task_q.put({"schritt": t("worker.step_p7_no_tool"), "sub_prog": 0})
+            return
 
     # Untertitel-Streams ermitteln
     streams = []

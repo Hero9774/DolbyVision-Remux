@@ -65,7 +65,7 @@ def _bereinige_log(text: str) -> str:
                 .replace("🔍","ANALYSE:").replace("📋","")
                 .replace("🔵","DV:").replace("📂","")
                 .replace("📥","EMBED:").replace("📦","MOVE:")
-                .replace("💾","BACKUP:").replace("🔬","SIM:")
+                .replace("💾","BACKUP:").replace("🔬","SCHRITT:")
                 .replace("⏮","ROLLBACK:").replace("↩","UNDO:")
                 .replace("⏭","SKIP:").replace("🎬","")
                 .replace("→","->"))

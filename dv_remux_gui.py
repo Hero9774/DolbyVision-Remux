@@ -1,8 +1,45 @@
 """
-dv_remux_gui.py  v5.11.0
+dv_remux_gui.py  v5.12.1
 ========================
 GUI tool: Dolby Vision MKV → MP4 remux + SRT subtitle extraction
 For Jellyfin / LG TV
+
+New in v5.12.1:
+  • Fixed the Profile 7 → 8.1 conversion, which silently did nothing.
+    dovi_tool 2.3.3 ignores the -m command line switch as soon as
+    --edit-config is passed — no message, exit code 0, and even an empty
+    config {} is enough. The mode now goes into the JSON itself
+    ({"mode": 2, "add_cmv4_default_metadata": true}).
+    What came out before was an MP4 whose dvvC box claimed profile 8.1 while
+    the RPU still described a dual-layer stream whose enhancement layer had
+    just been thrown away. An LG G4 refuses to open such files entirely.
+    Files produced by an earlier version have to be rebuilt from the original
+    MKV; there is nothing to repair in the MP4.
+  • Step 2 no longer trusts the exit code and the file size. The RPU of the
+    converted stream is read back (dv_remux/rpu_analyse.py, NAL type 62) and
+    the step fails hard unless disable_residual_flag is set and no EL
+    resampling filter is left. Reading it back needs no dovi_tool.
+  • Log files: the step marker 🔬 was written as "SIM:", so every step of a
+    real run read like a simulation. It is "SCHRITT:" now.
+
+New in v5.12.0:
+  • Plausibility check after every remux: the finished MP4's video length is
+    compared against the source container, and every audio track against the
+    MP4's own video. Background: ffmpeg can write an incomplete file and
+    still exit with code 0 – a real run left five MP4s whose audio ended
+    13 to 95 minutes before the picture while the log said "success" every
+    time. A hit is a WARNING, not an error: the MP4 is kept and the summary
+    turns yellow instead of green. Subtitles are deliberately not checked.
+  • mache_faststart_und_ftyp() no longer swallows a premature EOF while
+    copying mdat. It used to break out of the loop, os.replace() the
+    truncated temp file over the original and return True; now it raises and
+    the except path cleans up.
+  • Optional working folder for local processing: the MKV is moved off the
+    NAS, remuxed locally, and the MP4 moved back; every error path returns
+    the original to where it came from. Plus a statistics-tag fix.
+  • "Filme verkleinern": NFO follow-up on move-back, a repack lock
+    (MP4 source + audio-only run + no audio saving stays locked even if
+    toggled in the plan editor), and plan sorting.
 
 New in v5.11.0:
   • The Movies mode now also picks up MKV files lying directly in the root
