@@ -199,6 +199,38 @@ Hauptfensters (`remuxed`/`fehler`) und die des Konverters
 - Eigene Config-Keys nur mit Präfix `konv_`; `App._config_dict()` baut auf
   `self.cfg` auf, damit die Keys des jeweils anderen Fensters erhalten bleiben
 
+## Plausibilitätsprüfung nach dem Remux (seit v5.12.0)
+
+**ffmpeg kann eine unvollständige Datei schreiben und trotzdem mit Returncode 0
+enden.** Real beobachtet am Harry-Potter-Lauf 30.08.2026: fünf MP4s hatten
+Tonspuren, die 13 bis 95 Minuten vor dem Bildende aufhörten, eine hatte nur
+17 von 161 Minuten Video – das Log meldete acht Mal „Remux erfolgreich".
+Deshalb prüft `pruefe_remux_plausibel()` (pipeline.py) nach jedem Remux die
+Längen; aufgerufen wird sie in allen drei Workern direkt vor `erfolg = remux_ok`,
+also auch im Profil-7-Zweig.
+
+- Verglichen wird gegen **zwei** Bezugsgrößen: Video der MP4 gegen die
+  Containerdauer der Quelle (erkennt abgebrochene Läufe), Ton der MP4 gegen das
+  Video **derselben** MP4 (erkennt fehlende Tonspuren, ohne die Quelle zu
+  brauchen). Toleranz `DAUER_TOLERANZ_S` = 5 s.
+- **Untertitel werden bewusst nicht geprüft** – die letzte Zeile eines Films
+  liegt regelmäßig Minuten vor dem Abspann, das ist kein Fehler.
+- Die Dauern liefert `ermittle_spurdauern()` (mkv_analyse.py) mit einem
+  ffprobe-Aufruf aus dem Header. MP4 trägt die Dauer je Spur im moov (Feld
+  `duration`); **MKV kennt dieses Feld pro Spur nicht** – dort schreibt
+  mkvmerge sie als Stream-Tag `DURATION` (`"01:00:46.586000000"`), Fallback in
+  `_dauer_aus_tag()`.
+- Ein Treffer ist eine **WARNUNG**, kein Fehler: die MP4 bleibt liegen und wird
+  nicht gelöscht. Bei einer kaputten Quelle würde ein erneuter Lauf ohnehin
+  wieder dasselbe Ergebnis liefern. Gezählt wird in `stats["auffaellig"]`;
+  die GUI färbt den Abschluss-Status dann gelb statt grün.
+
+Verwandte Härtung in `mache_faststart_und_ftyp()`: die mdat-Kopierschleife
+brach bei vorzeitigem EOF still ab (`if not chunk: break`), schob die
+abgeschnittene Temp-Datei per `os.replace()` über das Original und gab
+trotzdem `True` zurück. Jetzt wirft sie stattdessen – der except-Zweig räumt
+auf und faststart meldet sauber `False`.
+
 ## Sicherungsordner wird nie mitgescannt
 
 `_ist_sicherungsordner()` (worker.py) hält den Backup-Ordner aus dem Scan heraus –

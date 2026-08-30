@@ -445,5 +445,12 @@
   "p7p8.step4_failed": "  ❌ [4/5] Could not inject the dvvC box.",
   "p7p8.step5_start": "  🔬  [5/5] faststart: moving moov before mdat …",
   "p7p8.step5_ok": "     ✅ MP4 done (DV P8.1, dvvC, faststart, mp42)",
-  "p7p8.step5_warn": "  ⚠  [5/5] faststart failed (out of disk space?). The MP4 is still usable."
+  "p7p8.step5_warn": "  ⚠  [5/5] faststart failed (out of disk space?). The MP4 is still usable.",
+  "pruef.ok": "  ✅ Durations verified: {dauer}, {spuren} audio track(s) complete",
+  "pruef.video_kurz": "  ⚠️  The MP4's video ends at {ist} instead of {soll} – the remux is incomplete (disk space? aborted?). Do not use this file.",
+  "pruef.audio_kurz": "  ⚠️  Audio track [{sprache}] ends at {ist} while the picture runs to {soll} – the film is silent from there on.",
+  "pruef.quelle_schon_kurz": "     ℹ  Cause is the source: {datei} itself only carries audio up to {ist}. Re-running the remux will not help, the file has to be replaced.",
+  "pruef.audio_fehlt": "  ⚠️  The MP4 contains no audio track at all, although the source does.",
+  "pruef.nicht_lesbar": "  ⚠️  {datei} cannot be analysed – duration check not possible.",
+  "worker.summary_suspicious": "  Suspicious durations:   {anzahl}"
 }
