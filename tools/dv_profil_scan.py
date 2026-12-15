@@ -17,8 +17,10 @@ Nur lesend – es wird keine Datei verändert.
 import argparse
 import csv
 import json
+import os
 import subprocess
 import sys
+import tempfile
 from collections import Counter
 from pathlib import Path
 
@@ -127,7 +129,6 @@ def rpu_passt_zu_profil8(ffmpeg: Path, datei: Path):
     """
     if rpu_ist_einlagig is None:
         return None
-    import tempfile
     tmp = Path(tempfile.gettempdir()) / f"_dv_scan_rpu_{os.getpid()}.hevc"
     try:
         erg = subprocess.run(
