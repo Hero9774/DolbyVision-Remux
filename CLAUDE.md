@@ -262,9 +262,13 @@ dem Verwerfen des Enhancement-Layers stimmt der 8.1-Record.
 
 `konvertiere_dv_p7_zu_p8()` (pipeline.py) baut die MP4 **selbst** zusammen und setzt
 die Box – im Profil-7-Zweig also weder `remux_zu_mp4()` noch `nachbearbeite_dv_mp4()`
-zusätzlich aufrufen. Fehlt dovi_tool, bleibt `ist_p7` False und es läuft der normale
-Remux; die Signalisierung ist dann möglicherweise nicht korrekt, das ist im Log
-vermerkt und bislang **nicht an echter Hardware geprüft**.
+zusätzlich aufrufen. Fehlt dovi_tool, wird die Datei **übersprungen** (Fehler im
+Log), statt in den normalen Remux zu fallen: ffmpeg stuft die dvvC-Box beim Copy
+selbst auf 8.1 herunter, lässt die RPU aber Profil 7 – solche MP4s öffnet der
+LG G4 nicht.
+
+**Der Profil-7→8.1-Weg ist am LG G4 verifiziert** (15.12.2026, Stand v5.14.0):
+die umgewandelte MP4 läuft dort mit Dolby Vision.
 
 Ab FFmpeg 9.0 gibt es für den EL-Auswurf alternativ den Bitstream-Filter
 `dovi_split=mode=bl_rpu`. Der ersetzt aber nur Schritt 1+2a, nicht die
