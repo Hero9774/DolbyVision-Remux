@@ -1326,8 +1326,11 @@ def remux_zu_mp4(ffmpeg: Path, mkv_pfad: Path, mp4_pfad: Path,
 # Zulässige Abweichung beim Längenvergleich Quelle <-> fertige MP4.
 # Ein paar Sekunden sind normal: die letzte Tonspur endet oft ein bis zwei
 # Frames vor dem Bild, und E-AC3-Frames sind 32 ms lang, lassen sich also
-# nicht bildgenau abschneiden.
-DAUER_TOLERANZ_S = 5.0
+# nicht bildgenau abschneiden. Bei vielen Rips fehlt der Ton zudem in den
+# letzten Sekunden des Abspanns (Blacklight 20 s, Beekeeper 14 s, Longlegs
+# 16 s) – das ist kein Defekt. Erst ab 15 s gilt eine Spur als abgeschnitten;
+# echte Defekte (John Wick 4: 8 Minuten) liegen weit darüber.
+DAUER_TOLERANZ_S = 15.0
 
 
 def pruefe_remux_plausibel(ffprobe: Path, quell_pfad: Path, mp4_pfad: Path,

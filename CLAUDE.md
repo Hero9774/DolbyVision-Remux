@@ -228,7 +228,7 @@ also auch im Profil-7-Zweig.
 - Verglichen wird gegen **zwei** Bezugsgrößen: Video der MP4 gegen die
   Containerdauer der Quelle (erkennt abgebrochene Läufe), Ton der MP4 gegen das
   Video **derselben** MP4 (erkennt fehlende Tonspuren, ohne die Quelle zu
-  brauchen). Toleranz `DAUER_TOLERANZ_S` = 5 s.
+  brauchen). Toleranz `DAUER_TOLERANZ_S` = 15 s (fehlender Ton im Abspann ist normal).
 - **Untertitel werden bewusst nicht geprüft** – die letzte Zeile eines Films
   liegt regelmäßig Minuten vor dem Abspann, das ist kein Fehler.
 - Die Dauern liefert `ermittle_spurdauern()` (mkv_analyse.py) mit einem

@@ -350,6 +350,27 @@ def hdr_art(video):
     return "SDR"
 
 
+def dv_profil(video):
+    """Gibt das Dolby-Vision-Profil als Text zurueck, z.B. "8.1", "7" oder "5".
+
+    ffprobe liefert es im side_data-Eintrag "DOVI configuration record":
+    dv_profile ist das Profil, dv_bl_signal_compatibility_id die Kennung
+    des Basislayers (bei Profil 8 die Zahl hinter dem Punkt: 8.1 = HDR10,
+    8.4 = HLG). Ohne Dolby Vision kommt ein leerer Text zurueck.
+    """
+    for eintrag in video.get("side_data_list") or []:
+        typ = str(eintrag.get("side_data_type", "")).lower()
+        if "dovi" in typ or "dolby vision" in typ:
+            profil = eintrag.get("dv_profile")
+            if profil is None:
+                return "?"
+            kompat = eintrag.get("dv_bl_signal_compatibility_id")
+            if int(profil) == 8 and kompat is not None:
+                return f"{profil}.{kompat}"
+            return str(profil)
+    return ""
+
+
 def nur_umpacken(endung, aktion, ton_ersparnis):
     """
     Wahr, wenn ein Lauf nur den Container wechseln wuerde, ohne ein Byte zu
@@ -475,6 +496,7 @@ def bewerte(datei, info, stufe):
         "hoehe": hoehe,
         "codec": video.get("codec_name"),
         "hdr": hdr,
+        "profil": dv_profil(video),
         "dauer": dauer,
         "n_audio": len(audiospuren),
         "gewaehlt": gewaehlt,
@@ -616,7 +638,7 @@ def baue_sub_merge_befehl(encodiert, quelle, ziel, subs):
 # ---------------------------------------------------------------------------
 
 PLAN_SPALTEN = ["NR", "MACHEN", "AKTION", "SPART_GB", "GROESSE_GB", "NEU_GB",
-                "VIDEO_MBIT", "ZIEL_MBIT", "AUFLOESUNG", "HDR", "CODEC",
+                "VIDEO_MBIT", "ZIEL_MBIT", "AUFLOESUNG", "HDR", "PROFIL", "CODEC",
                 "TONSPUREN", "BEHALTE", "WARNUNG", "DATEI"]
 
 
@@ -667,7 +689,7 @@ def planen(args, quelle_wurzel):
                 f"{(d['groesse'] - d['ersparnis']) / GB:.2f}".replace(".", ","),
                 f"{d['video_bitrate'] / 1e6:.1f}".replace(".", ","),
                 f"{d['ziel_bitrate'] / 1e6:.1f}".replace(".", ","),
-                f"{d['hoehe']}p", d["hdr"], d["codec"],
+                f"{d['hoehe']}p", d["hdr"], d["profil"], d["codec"],
                 d["n_audio"], behalte, d["warnung"], d["pfad"],
             ])
 

@@ -359,9 +359,10 @@ class App(tk.Tk):
         self.lbl_plan.pack(side="right", padx=6)
 
         self.PLAN_ANZEIGE = ["NR", "MACHEN", "AKTION", "SPART_GB", "GROESSE_GB",
-                             "NEU_GB", "AUFLOESUNG", "HDR", "WARNUNG", "DATEI"]
+                             "NEU_GB", "AUFLOESUNG", "HDR", "PROFIL", "WARNUNG",
+                             "DATEI"]
         breiten = {"NR": 40, "MACHEN": 60, "AKTION": 80, "SPART_GB": 70,
-                   "GROESSE_GB": 80, "NEU_GB": 65, "AUFLOESUNG": 80, "HDR": 85,
+                   "GROESSE_GB": 80, "NEU_GB": 65, "AUFLOESUNG": 80, "HDR": 85, "PROFIL": 60,
                    "WARNUNG": 200, "DATEI": 420}
         wrapper = ttk.Frame(tab_plan, style="Panel.TFrame")
         wrapper.pack(fill="both", expand=True, padx=8, pady=(0, 8))

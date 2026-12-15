@@ -1,0 +1,4 @@
+# Berichte von neuremux_abgleich.py (persoenliche Laufdaten)
+neuremux_abgleich*.html
+neuremux_abgleich*.csv
+neuremux_abgleich_gui.json
