@@ -37,7 +37,7 @@ steht aber kein `import os`. Das Skript stürzt mit `NameError` ab, sobald es di
 erste Datei mit Profil 8 erreicht. Das Hauptprogramm ist nicht betroffen, nur
 dieses eigenständige Werkzeug.
 
-**Fix:** `import os` zu den Imports oben.
+**Fix:** `import os` zu den Imports oben – liegt als eigener PR #3 vor.
 
 Ansonsten ist `pyflakes` über `dv_remux/`, `dv_remux_gui.py`, `tools/` und
 `Filme verkleinern/` sauber.
