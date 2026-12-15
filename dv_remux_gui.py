@@ -1,8 +1,17 @@
 """
-dv_remux_gui.py  v5.14.0
+dv_remux_gui.py  v5.14.1
 ========================
 GUI tool: Dolby Vision MKV → MP4 remux + SRT subtitle extraction
 For Jellyfin / LG TV
+
+New in v5.14.1:
+  • Shrink Movies: new plan action "hdr10" turns Dolby Vision into plain
+    HDR10. Profile 7/8: DV data is cut out (dovi_split + dovi_rpu strip),
+    the picture is copied bit for bit. Profile 5: libplacebo (Vulkan)
+    applies the RPU and outputs BT.2020/PQ, then hevc_amf re-encodes.
+    Savings are stored per action in the plan, the plan editor updates
+    SPART_GB/NEU_GB when the action is switched. Plan column PROFIL.
+  • Remux plausibility tolerance 5 -> 15 s; tools/neuremux_abgleich.py.
 
 New in v5.14.0:
   • "Shrink Movies" button in the main GUI: launches the standalone

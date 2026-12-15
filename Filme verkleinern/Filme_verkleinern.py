@@ -22,7 +22,11 @@ Es arbeitet immer in zwei Schritten:
   Das schreibt eine Datei "plan.csv". Die kannst du in Excel oder LibreOffice
   oeffnen. In der Spalte MACHEN steht "ja" oder "nein" - das aenderst du
   einfach fuer jeden Film so, wie du es willst. In der Spalte AKTION steht
-  "ton" oder "ton+video" - auch die darfst du aendern.
+  "ton", "ton+video" oder "hdr10" - auch die darfst du aendern.
+
+  "hdr10" (nur bei Dolby-Vision-Dateien) macht aus Dolby Vision normales
+  HDR10, siehe dv_zu_hdr10_weg(). Beim Planen schlaegt das Script das nur
+  vor, wenn --dv-zu-hdr10 gesetzt ist; sonst bleibt Dolby Vision erhalten.
 
   Schritt 2 - AUSFUEHREN (jetzt wird wirklich gearbeitet):
 
@@ -116,6 +120,20 @@ ERKENNTNISSE (empirisch verifiziert, Aug 2026, ffmpeg 9.0 / AMD hevc_amf):
     siehe NUR_KOPIERBAR.
   * Erfahrungswerte RX-7000-Klasse: 2160p mit 22 Mbit/s ~90 fps (3,9x);
     1608p-Cinemascope mit 14 Mbit/s ~185 fps (7,8x).
+  * Dolby Vision -> HDR10 (AKTION "hdr10", Dez 2026, ffmpeg 9.1):
+    Profil 7 und 8 tragen schon ein echtes HDR10-Bild als Basisschicht. Dort
+    reicht es, RPU (NAL 62) und Enhancement-Layer (NAL 63) herauszuschneiden:
+    "-bsf:v dovi_split=mode=bl,dovi_rpu=strip=1". dovi_split allein laesst den
+    DOVI-Record im Container stehen, dovi_rpu=strip allein laesst bei
+    Profil 7 den EL im Strom - erst die Kette entfernt beides. Mastering
+    Display / MaxCLL stecken als SEI im Basisstrom und bleiben erhalten.
+    Profil 5 hat KEIN HDR10-Bild (IPT-PQ-C2-Farbraum), Weglassen der RPU
+    ergaebe gruen/lila verfaelschte Farben. Dort rechnet libplacebo ueber
+    Vulkan die RPU ins Bild ein (apply_dolbyvision ist Standard) und gibt
+    BT.2020/PQ aus, danach normal hevc_amf. An "Do Not Enter" (P5) per
+    Standbild gegen die DV-Wiedergabe von libplacebo verglichen: gleich.
+    ~3,5x Echtzeit in 4K. Statische HDR10-Metadaten hat eine P5-Quelle
+    nicht, die Datei traegt dann nur die PQ-Kennung im VUI.
 """
 
 import argparse
@@ -219,6 +237,27 @@ SCHAETZUNG = {
     # Ohne Decoder liefert ffprobe hier ohnehin selten eine echte Bitrate.
     "ac4": 320_000,
 }
+
+# Gueltige Werte der Plan-Spalte AKTION
+AKTIONEN = ("ton", "ton+video", "hdr10")
+
+# Beim Planen Dolby-Vision-Dateien gleich auf "hdr10" setzen (--dv-zu-hdr10)
+DV_ZU_HDR10 = False
+
+# Profil 7/8: RPU und Enhancement-Layer herausschneiden, Bild bleibt unberuehrt
+DV_STRIP_BSF = "dovi_split=mode=bl,dovi_rpu=strip=1"
+
+# Profil 5: libplacebo rechnet die RPU ins Bild ein und gibt HDR10 aus
+DV_P5_FILTER = ("hwupload,libplacebo=format=p010le:colorspace=bt2020nc:"
+                "color_primaries=bt2020:color_trc=smpte2084:range=tv,"
+                "hwdownload,format=p010le")
+
+# Zielbitrate fuer Profil 5 = Quellbitrate x Faktor, gedeckelt durch
+# ZIEL_BITRATE. Gemessen an 20 s "Do Not Enter" (Quelle 4,9 Mbit), VMAF gegen
+# die libplacebo-Umrechnung der Quelle: Faktor 1,0 -> 88,8, Faktor 1,5 ->
+# 89,7. Die 50 Prozent mehr Platz bringen also fast nichts - 1,0 haelt die
+# Datei etwa so gross wie das Original.
+DV_P5_BITRATE_FAKTOR = 1.0
 
 JA_WOERTER = {"ja", "j", "yes", "y", "x", "1", "true", "wahr"}
 
@@ -371,6 +410,35 @@ def dv_profil(video):
     return ""
 
 
+def dv_zu_hdr10_weg(profil):
+    """
+    Wie wird aus dieser Dolby-Vision-Datei HDR10?
+      "strip"  - Profil 7 / 8.x: DV-Daten herausschneiden, kein Neukodieren
+      "p5"     - Profil 5: Farbumrechnung mit libplacebo + Neukodieren
+      None     - geht nicht (kein DV, Profil 10 = AV1, unbekannt)
+    """
+    profil = str(profil or "")
+    if profil == "5":
+        return "p5"
+    if profil == "7" or profil.startswith("8"):
+        return "strip"
+    return None
+
+
+def video_modus(daten):
+    """
+    Was passiert mit dem Bild?  "copy", "encode", "strip" oder "p5".
+    Profil 5 wird bei JEDEM Neukodieren ueber libplacebo umgerechnet - auch
+    bei "ton+video", sonst laege IPT-Farbraum mit BT.2020-Kennung in der Datei.
+    """
+    weg = dv_zu_hdr10_weg(daten.get("profil"))
+    if daten["aktion"] == "hdr10":
+        return weg or "copy"
+    if daten["aktion"] == "ton+video":
+        return "p5" if weg == "p5" else "encode"
+    return "copy"
+
+
 def nur_umpacken(endung, aktion, ton_ersparnis):
     """
     Wahr, wenn ein Lauf nur den Container wechseln wuerde, ohne ein Byte zu
@@ -407,10 +475,50 @@ def analysiere(datei):
         return None
 
 
-def bewerte(datei, info, stufe):
+def schaetze_el_anteil(datei, dauer):
+    """
+    Welcher Anteil des Videostroms ist bei Profil 7 der Enhancement-Layer?
+
+    ffprobe kennt die Groesse nicht - EL und Basislayer stecken in denselben
+    Paketen. Deshalb werden an drei Stellen (20/50/80 Prozent) je 8 s als
+    roher HEVC-Strom ausgelesen, einmal komplett und einmal nur der
+    Basislayer (dovi_split), und die Bytes verglichen. Eine einzelne Probe aus
+    der Filmmitte lag an "Der wilde Roboter" deutlich daneben (9,1 statt
+    6,0 GB). Laeuft nur beim Planen und nur fuer Profil 7. Rueckgabe
+    0.0..1.0, 0.0 wenn die Messung nicht klappt - es bleibt eine Schaetzung.
+    """
+    def bytes_von(start, extra):
+        befehl = ["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{start:.0f}",
+                  "-t", "8", "-i", str(datei), "-map", "0:v:0", "-c", "copy",
+                  *extra, "-f", "hevc", "-"]
+        try:
+            erg = subprocess.run(befehl, capture_output=True, timeout=300)
+        except (subprocess.TimeoutExpired, OSError):
+            return 0
+        return len(erg.stdout) if erg.returncode == 0 else 0
+
+    alles = basis = 0
+    for anteil in (0.2, 0.5, 0.8):
+        start = max(0.0, dauer * anteil)
+        a = bytes_von(start, [])
+        b = bytes_von(start, ["-bsf:v", "dovi_split=mode=bl"])
+        if a > 0 and 0 < b <= a:
+            alles += a
+            basis += b
+    if alles <= 0:
+        return 0.0
+    return 1 - basis / alles
+
+
+def bewerte(datei, info, stufe, el_messen=False):
     """
     Rechnet fuer eine Datei aus, was sich lohnt.
     Gibt ein dict mit allen Plan-Angaben zurueck (oder None bei Problemen).
+
+    Fuer jede AKTION wird die Ersparnis getrennt ausgerechnet ("spart"), damit
+    die GUI beim Umschalten im Plan die richtige Zahl zeigen kann.
+    el_messen: bei Profil 7 die Groesse des Enhancement-Layers messen
+    (nur beim Planen sinnvoll, siehe schaetze_el_anteil).
     """
     alle = info.get("streams", [])
     video = next((s for s in alle if s.get("codec_type") == "video"
@@ -475,6 +583,44 @@ def bewerte(datei, info, stufe):
         if MIN_GROESSE_GB and groesse < MIN_GROESSE_GB * GB:
             machen = "nein"
 
+    # Dolby Vision -> HDR10 nur auf ausdruecklichen Wunsch (--dv-zu-hdr10)
+    profil = dv_profil(video)
+    weg = dv_zu_hdr10_weg(profil) if hdr == "DolbyVision" else None
+    p5_bitrate = min(ziel_bitrate, int(video_bitrate * DV_P5_BITRATE_FAKTOR))
+    if DV_ZU_HDR10 and weg:
+        aktion = "hdr10"
+        # Die Ersparnis dazu steht weiter unten in spart["hdr10"]
+        if weg == "p5":
+            ziel_bitrate = p5_bitrate
+            warnungen = ["Profil 5 - wird fuer HDR10 neu kodiert"]
+        else:
+            warnungen = []
+        machen = "ja"
+        if MIN_GROESSE_GB and groesse < MIN_GROESSE_GB * GB:
+            machen = "nein"
+    elif hdr == "DolbyVision" and weg == "p5":
+        # Auch fuer einen von Hand gewaehlten Lauf die passende Bitrate zeigen
+        ziel_bitrate = p5_bitrate
+
+    # --- Ersparnis je AKTION, fuer die Umschaltung im Plan-Editor ---
+    # ton+video kodiert immer auf ziel_bitrate, auch unterhalb der
+    # KODIER_SCHWELLE - die Zahl ist dann klein oder sogar negativ.
+    # Bei Profil 5 gilt fuer beide Kodier-Wege dieselbe Zielbitrate.
+    video_ziel = p5_bitrate if weg == "p5" else ziel_video_bitrate(hoehe)
+    spart = {"ton": ton_ersparnis,
+             "ton+video": ton_ersparnis
+                          + int((video_bitrate - video_ziel) * dauer / 8)}
+    if weg == "p5":
+        spart["hdr10"] = spart["ton+video"]
+    elif weg == "strip":
+        el_anteil = 0.0
+        if profil == "7" and el_messen:
+            el_anteil = schaetze_el_anteil(datei, dauer)
+        # Bei Profil 8 ist nur die RPU weg - wenige kB pro Minute, also 0
+        spart["hdr10"] = ton_ersparnis + int(video_bitrate * el_anteil * dauer / 8)
+    if aktion == "hdr10":
+        ersparnis = spart["hdr10"]
+
     # Sperre gegen reines Umpacken (Begruendung siehe nur_umpacken)
     if nur_umpacken(datei.suffix, aktion, ton_ersparnis):
         machen = "nein"
@@ -496,7 +642,9 @@ def bewerte(datei, info, stufe):
         "hoehe": hoehe,
         "codec": video.get("codec_name"),
         "hdr": hdr,
-        "profil": dv_profil(video),
+        "profil": profil,
+        "spart": spart,
+        "subs": sub_streams_von(info),
         "dauer": dauer,
         "n_audio": len(audiospuren),
         "gewaehlt": gewaehlt,
@@ -509,8 +657,15 @@ def bewerte(datei, info, stufe):
 # ---------------------------------------------------------------------------
 
 def baue_befehl(quelle, ziel, daten, hwaccel=False):
+    modus = video_modus(daten)
+    kodieren = modus in ("encode", "p5")
     befehl = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-stats"]
-    if hwaccel:
+    if modus == "p5":
+        # libplacebo laeuft ueber Vulkan; -hwaccel wuerde die Frames schon
+        # in D3D11 dekodieren, die hwupload nicht annimmt. Ausserdem braucht
+        # libplacebo die RPU als Frame-Daten, die der Software-Decoder liefert.
+        befehl += ["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk"]
+    elif hwaccel:
         befehl += ["-hwaccel", "auto"]
     befehl += ["-i", str(quelle), "-map", "0:v:0"]
 
@@ -523,13 +678,22 @@ def baue_befehl(quelle, ziel, daten, hwaccel=False):
     # (Encoder liefert 7 Frames, dann Stillstand; betrifft hevc_amf UND
     # libx265). Die Untertitel kommen in einem zweiten Copy-Durchgang dazu,
     # siehe baue_sub_merge_befehl().
-    if daten["aktion"] != "ton+video":
+    if not kodieren:
         befehl += ["-map", "0:s?", "-map", "0:t?"]
     befehl += ["-map_chapters", "0", "-map_metadata", "0",
                "-c", "copy"]
+    if not kodieren:
+        # mov_text aus MP4-Quellen nimmt Matroska nicht per Copy an
+        for position, (_, codec) in enumerate(daten.get("subs") or []):
+            if codec in SUBS_NACH_SRT:
+                befehl += [f"-c:s:{position}", "srt"]
 
     # --- Video ---
-    if daten["aktion"] == "ton+video":
+    if modus == "strip":
+        befehl += ["-bsf:v", DV_STRIP_BSF]
+    if modus == "p5":
+        befehl += ["-vf", DV_P5_FILTER]
+    if kodieren:
         ziel_bit = daten["ziel_bitrate"]
         if ENCODER.startswith("lib"):
             # Prozessor-Encoder arbeiten mit CRF statt mit Bitrate
@@ -547,11 +711,14 @@ def baue_befehl(quelle, ziel, daten, hwaccel=False):
                 befehl += ["-level", "5.1", "-tier", "main"]
         # Farbraum weitergeben, sonst wirkt HDR-Material blass
         if daten["hdr"] in ("HDR10", "DolbyVision"):
+            # Bei Profil 5 stimmt das erst durch DV_P5_FILTER, bei 7/8 ist
+            # der Basislayer ohnehin schon BT.2020/PQ.
             befehl += ["-pix_fmt", "p010le" if not ENCODER.startswith("lib")
                        else "yuv420p10le",
                        "-color_primaries", "bt2020",
                        "-color_trc", "smpte2084",
-                       "-colorspace", "bt2020nc"]
+                       "-colorspace", "bt2020nc",
+                       "-color_range", "tv"]
         elif daten["hdr"] == "HLG":
             befehl += ["-pix_fmt", "p010le" if not ENCODER.startswith("lib")
                        else "yuv420p10le",
@@ -639,7 +806,10 @@ def baue_sub_merge_befehl(encodiert, quelle, ziel, subs):
 
 PLAN_SPALTEN = ["NR", "MACHEN", "AKTION", "SPART_GB", "GROESSE_GB", "NEU_GB",
                 "VIDEO_MBIT", "ZIEL_MBIT", "AUFLOESUNG", "HDR", "PROFIL", "CODEC",
-                "TONSPUREN", "BEHALTE", "WARNUNG", "DATEI"]
+                "TONSPUREN", "BEHALTE", "WARNUNG", "DATEI",
+                # Ersparnis je AKTION - die GUI rechnet SPART_GB/NEU_GB beim
+                # Umschalten damit nach. Leer = Aktion fuer die Datei unmoeglich.
+                "SPART_TON", "SPART_VIDEO", "SPART_HDR10"]
 
 
 def planen(args, quelle_wurzel):
@@ -662,7 +832,8 @@ def planen(args, quelle_wurzel):
         # Eine einzelne kaputte Datei darf niemals den ganzen Durchlauf killen
         try:
             info = analysiere(datei)
-            daten = bewerte(datei, info, args.stufe) if info else None
+            daten = (bewerte(datei, info, args.stufe, el_messen=True)
+                     if info else None)
         except Exception as problem:                     # noqa: BLE001
             daten = None
             sag(f"   Problem bei {datei.name}: {problem}")
@@ -691,11 +862,15 @@ def planen(args, quelle_wurzel):
                 f"{d['ziel_bitrate'] / 1e6:.1f}".replace(".", ","),
                 f"{d['hoehe']}p", d["hdr"], d["profil"], d["codec"],
                 d["n_audio"], behalte, d["warnung"], d["pfad"],
+                *[f"{d['spart'][a] / GB:.2f}".replace(".", ",")
+                  if a in d["spart"] else ""
+                  for a in ("ton", "ton+video", "hdr10")],
             ])
 
     ja = [d for d in zeilen if d["machen"] == "ja"]
     nur_ton = [d for d in ja if d["aktion"] == "ton"]
     mit_video = [d for d in ja if d["aktion"] == "ton+video"]
+    zu_hdr10 = [d for d in ja if d["aktion"] == "hdr10"]
 
     sag()
     sag("=" * 70)
@@ -712,6 +887,9 @@ def planen(args, quelle_wurzel):
         f"spart {sum(d['ersparnis'] for d in nur_ton) / GB:>7,.0f} GB")
     sag(f"  davon Ton + Video      : {len(mit_video):>4}  "
         f"spart {sum(d['ersparnis'] for d in mit_video) / GB:>7,.0f} GB")
+    if zu_hdr10:
+        sag(f"  davon DV -> HDR10      : {len(zu_hdr10):>4}  "
+            f"spart {sum(d['ersparnis'] for d in zu_hdr10) / GB:>7,.0f} GB")
     sag(f"  ERSPARNIS GESAMT       : {sum(d['ersparnis'] for d in ja) / GB:>12,.0f} GB")
     sag()
     if fehler:
@@ -730,7 +908,8 @@ def planen(args, quelle_wurzel):
     sag("So geht es weiter:")
     sag(f"  1. Oeffne {args.plan} in Excel oder LibreOffice.")
     sag("  2. Setze die Spalte MACHEN auf ja oder nein, wie du moechtest.")
-    sag("     In AKTION kannst du zwischen 'ton' und 'ton+video' wechseln.")
+    sag("     In AKTION kannst du zwischen 'ton' und 'ton+video' wechseln,")
+    sag("     bei Dolby-Vision-Dateien auch 'hdr10' (DV wird zu HDR10).")
     sag("  3. Speichern (als CSV mit Semikolon!), dann:")
     sag(f"     python {Path(sys.argv[0]).name} --run")
 
@@ -820,7 +999,20 @@ def ausfuehren(args, quelle_wurzel, ziel_wurzel):
             sag(f"{kopf}\n      FEHLER: keine Videospur gefunden")
             fehler += 1
             continue
-        daten["aktion"] = aktion if aktion in ("ton", "ton+video") else "ton"
+        daten["aktion"] = aktion if aktion in AKTIONEN else "ton"
+        if daten["aktion"] == "hdr10":
+            if daten["hdr"] != "DolbyVision":
+                sag(f"{kopf}\n      UEBERSPRUNGEN: hdr10 gewaehlt, aber die Datei "
+                    f"hat kein Dolby Vision ({daten['hdr']})")
+                uebersprungen += 1
+                continue
+            if dv_zu_hdr10_weg(daten["profil"]) is None:
+                sag(f"{kopf}\n      UEBERSPRUNGEN: Dolby Vision Profil "
+                    f"{daten['profil'] or '?'} laesst sich nicht nach HDR10 wandeln")
+                uebersprungen += 1
+                continue
+        modus = video_modus(daten)
+        kodieren = modus in ("encode", "p5")
 
         # Harte Sperre - greift auch dann, wenn im Plan-Editor MACHEN auf "ja"
         # gestellt wurde. Geprueft wird gegen die Aktion aus dem Plan, ein
@@ -843,8 +1035,14 @@ def ausfuehren(args, quelle_wurzel, ziel_wurzel):
         sag(f"      {aktion}  |  {vorher / GB:.1f} GB  |  {daten['hoehe']}p "
             f"{daten['hdr']}  |  Video {daten['video_bitrate'] / 1e6:.1f} Mbit/s"
             + (f" -> {daten['ziel_bitrate'] / 1e6:.1f} Mbit/s"
-               if aktion == "ton+video" else ""))
-        if daten["warnung"] and aktion == "ton+video":
+               if kodieren else ""))
+        if modus == "strip":
+            sag(f"      Dolby Vision Profil {daten['profil']} -> HDR10: "
+                f"DV-Daten werden entfernt, das Bild wird nur kopiert")
+        elif modus == "p5":
+            sag("      Dolby Vision Profil 5 -> HDR10: Farbumrechnung mit "
+                "libplacebo und Neukodieren")
+        elif daten["warnung"] and kodieren:
             sag(f"      Achtung: {daten['warnung']}")
 
         # Lokale Verarbeitung: die Quelle einmal in den Arbeitsordner kopieren
@@ -892,7 +1090,7 @@ def ausfuehren(args, quelle_wurzel, ziel_wurzel):
         befehl = baue_befehl(lese_quelle, temp, daten, hwaccel=args.hwaccel)
 
         subs = sub_streams_von(info)
-        merge_noetig = daten["aktion"] == "ton+video" and (subs or hat_anhaenge(info))
+        merge_noetig = kodieren and (subs or hat_anhaenge(info))
 
         if args.testlauf:
             if args.arbeitsordner:
@@ -928,6 +1126,19 @@ def ausfuehren(args, quelle_wurzel, ziel_wurzel):
             raeume_arbeitsordner()
             fehler += 1
             continue
+
+        # Bei hdr10 darf im Ergebnis kein Dolby Vision mehr stecken
+        if daten["aktion"] == "hdr10":
+            neu_video = next((s for s in (pruefung or {}).get("streams", [])
+                              if s.get("codec_type") == "video"), None)
+            neu_hdr = hdr_art(neu_video) if neu_video else "?"
+            if neu_hdr in ("DolbyVision", "?"):
+                sag(f"      FEHLER: im Ergebnis steckt noch Dolby Vision "
+                    f"({neu_hdr}) - Datei verworfen")
+                temp.unlink(missing_ok=True)
+                raeume_arbeitsordner()
+                fehler += 1
+                continue
 
         # Beim Neukodieren fehlen die Untertitel noch (ffmpeg-9.0-Haenger,
         # siehe baue_befehl) - jetzt per Copy-Durchgang aus dem Original holen.
@@ -1122,6 +1333,19 @@ def aktualisiere_nfo(nfo_pfad, video_pfad, info):
             _nfo_setze(el_v, "height", int(video["height"]))
         if alt_codec != codec:
             aenderungen.append(f"video codec: {alt_codec or '?'} -> {codec}")
+        # hdrtype nur nachziehen, wenn die NFO das Feld fuehrt. Wichtig nach
+        # AKTION hdr10: das Remux-Tool waehlt seine Filme ueber
+        # hdrtype=dolbyvision aus und wuerde die Datei sonst wieder anfassen.
+        el_hdr = el_v.find("hdrtype")
+        if el_hdr is not None:
+            neu_hdr = {"DolbyVision": "dolbyvision", "HDR10": "hdr10",
+                       "HLG": "hlg"}.get(hdr_art(video), "")
+            alt_hdr = (el_hdr.text or "").strip()
+            # "hdr10+" ist fuer uns auch HDR10 - nicht herabstufen
+            if alt_hdr != neu_hdr and not (neu_hdr == "hdr10"
+                                           and alt_hdr.startswith("hdr10")):
+                el_hdr.text = neu_hdr
+                aenderungen.append(f"hdrtype: {alt_hdr or '-'} -> {neu_hdr or '-'}")
         if neu_rate and str(alt_rate) != str(neu_rate):
             aenderungen.append(f"video bitrate: {alt_rate} -> {neu_rate}")
 
@@ -1349,7 +1573,7 @@ def zurueckschieben(args, quelle_wurzel, ziel_wurzel):
 # ---------------------------------------------------------------------------
 
 def main():
-    global ENCODER, MIN_ERSPARNIS_MB, MIN_GROESSE_GB, PROTOKOLL
+    global ENCODER, MIN_ERSPARNIS_MB, MIN_GROESSE_GB, PROTOKOLL, DV_ZU_HDR10
 
     p = argparse.ArgumentParser(
         description="Verkleinert eine Filmbibliothek - immer erst als Simulation.")
@@ -1390,6 +1614,11 @@ def main():
                         "statt direkt auf dem Server zu arbeiten. Lohnt sich, "
                         "wenn der Server nebenbei anderes zu tun hat. "
                         "Leer = wie bisher direkt auf dem Server.")
+    p.add_argument("--dv-zu-hdr10", action="store_true", dest="dv_zu_hdr10",
+                   help="Beim Planen Dolby-Vision-Dateien auf AKTION hdr10 setzen: "
+                        "Profil 7/8 verlieren nur die DV-Daten (kein Neukodieren), "
+                        "Profil 5 wird mit Farbumrechnung neu kodiert. "
+                        "Dolby Vision ist danach weg.")
     p.add_argument("--hwaccel", action="store_true",
                    help="Auch beim Dekodieren die Grafikkarte nutzen (schneller, "
                         "kann aber bei manchen Dateien Probleme machen)")
@@ -1406,6 +1635,7 @@ def main():
     ENCODER = args.encoder
     MIN_ERSPARNIS_MB = args.min_ersparnis
     MIN_GROESSE_GB = args.ab_groesse
+    DV_ZU_HDR10 = args.dv_zu_hdr10
 
     quelle_wurzel = Path(args.quelle)
     ziel_wurzel = Path(args.ziel)

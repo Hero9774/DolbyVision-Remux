@@ -13,7 +13,7 @@ python dv_remux_gui.py
 ## Zweck
 
 `dv_remux_gui.py` ist nur der Einstiegspunkt; die Logik liegt im Paket `dv_remux/`.
-Die Version steht an **einer** Stelle: `konstanten.py` → `VERSION` (aktuell **5.14.0**).
+Die Version steht an **einer** Stelle: `konstanten.py` → `VERSION` (aktuell **5.14.1**).
 
 Drei Betriebsmodi (Toggle-Buttons in der GUI, Config-Key `"modus"`):
 - **`"filme"`** – steuert `verarbeite_sammlung()`. `_sammle_filme()` akzeptiert
@@ -71,7 +71,8 @@ Laufzeitprüfung ±2 s vor jedem Ersetzen). Die GUI ist ein
 Subprocess-Wrapper im Stil von `dv_remux/gui.py` mit Plan-Editor
 (MACHEN/AKTION direkt in der Tabelle umschalten, Spalten per Klick auf den
 Kopf sortierbar – reine Anzeige, `plan.csv` bleibt in Planreihenfolge).
-DV-Quellen werden nie neu kodiert, nur der Ton wird angefasst.
+DV-Quellen werden nie neu kodiert, nur der Ton wird angefasst – außer bei
+AKTION `hdr10` mit Profil 5 (siehe unten).
 
 - **Start aus der Haupt-GUI** (seit v5.14.0): Button neben dem
   Video-Konverter, `App._verkleinerer_oeffnen()` startet
@@ -113,6 +114,26 @@ DV-Quellen werden nie neu kodiert, nur der Ton wird angefasst.
   nach `<name>.nfo.vor_slim.bak`, damit das `movie.nfo.bak` des Remux-Laufs
   erhalten bleibt. `finde_nfo()` nimmt `movie.nfo` nur, wenn höchstens **eine**
   Videodatei im Ordner liegt. Abschalten: `--keine-nfo`.
+- **AKTION `hdr10` macht aus Dolby Vision normales HDR10** (Dez 2026,
+  ffmpeg 9.1). Wird beim Planen nur mit `--dv-zu-hdr10` (GUI-Häkchen
+  „Dolby Vision → HDR10") vorgeschlagen, sonst im Plan-Editor per Rechtsklick
+  wählbar (nur bei `HDR=DolbyVision`). `dv_zu_hdr10_weg()` entscheidet:
+  Profil 7/8 → `-bsf:v dovi_split=mode=bl,dovi_rpu=strip=1`, reines Copy
+  (`dovi_split` allein lässt den DOVI-Record im Container, `dovi_rpu=strip`
+  allein bei P7 den EL im Strom – erst die Kette entfernt beides). Profil 5 →
+  `libplacebo` über Vulkan rechnet die RPU ins Bild ein (IPT-PQ-C2 →
+  BT.2020/PQ), dann `hevc_amf`; Zielbitrate `min(ZIEL_BITRATE, Quelle × DV_P5_BITRATE_FAKTOR)`, Faktor 1,0 (Faktor 1,5 brachte an Do Not Enter nur +0,9 VMAF für +50 % Größe).
+  Profil 5 läuft **auch bei `ton+video`** über libplacebo (`video_modus()`),
+  sonst läge IPT mit BT.2020-Kennung in der Datei. Profil 10 (AV1) wird
+  übersprungen. Nach dem Lauf wird geprüft, dass kein DOVI-Record mehr
+  drinsteckt; `aktualisiere_nfo()` zieht ein vorhandenes `<hdrtype>` nach.
+- **Ersparnis je AKTION im Plan:** Spalten `SPART_TON`/`SPART_VIDEO`/
+  `SPART_HDR10`; der Plan-Editor setzt beim Umschalten der AKTION
+  `SPART_GB`/`NEU_GB` daraus neu. Bei Profil 7 misst `schaetze_el_anteil()`
+  beim Planen den EL-Anteil an 3 × 8 s (20/50/80 %, je zweimal lesen, einmal
+  mit `dovi_split`); Der wilde Roboter: geschätzt 5,9 GB, tatsächlich ~5,7 GB.
+  Echtlauf 15.12.2026: Do Not Enter (P5) 27,8 min, Der wilde Roboter (P7,
+  52 GB) 41,3 min, beide ohne DOVI-Record; LG-G4-Test steht noch aus.
 - **AC-4 kann ffmpeg 9.0 nicht anfassen.** `-codecs` zeigt `..A.L. ac4`,
   also leere Decode- *und* Encode-Felder; `-h encoder=ac4` meldet „no
   encoders available". Es gibt keine freie AC-4-Bibliothek (Dolby-Lizenz),

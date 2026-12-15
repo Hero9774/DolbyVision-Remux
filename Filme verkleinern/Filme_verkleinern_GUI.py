@@ -107,6 +107,7 @@ class App(tk.Tk):
         self.var_arbeit    = tk.StringVar(value=cfg.get("arbeitsordner", r"E:\temp"))
         self.var_arbeit_an = tk.BooleanVar(value=cfg.get("arbeitsordner_an", False))
         self.var_hwaccel   = tk.BooleanVar(value=cfg.get("hwaccel", False))
+        self.var_dv_hdr10  = tk.BooleanVar(value=cfg.get("dv_zu_hdr10", False))
         self.var_testlauf  = tk.BooleanVar(value=cfg.get("testlauf", False))
         self.var_autoscroll = tk.BooleanVar(value=True)
 
@@ -284,6 +285,9 @@ class App(tk.Tk):
                         variable=self.var_hwaccel).pack(side="left", padx=(16, 0))
         ttk.Checkbutton(opt1, text="Testlauf (nur Befehle zeigen)",
                         variable=self.var_testlauf).pack(side="left", padx=(16, 0))
+        # Wirkt nur beim Planen: DV-Dateien bekommen dann AKTION "hdr10"
+        ttk.Checkbutton(opt1, text="Dolby Vision → HDR10 (beim Planen)",
+                        variable=self.var_dv_hdr10).pack(side="left", padx=(16, 0))
 
         # Options-Zeile 2: ab-Größe, min-Ersparnis, Filter, Limit
         opt2 = ttk.Frame(panel, style="Panel.TFrame")
@@ -347,7 +351,7 @@ class App(tk.Tk):
         ttk.Button(plan_btns, text="MACHEN ja/nein  (Doppelklick/Leertaste)",
                    style="Log.TButton",
                    command=self._machen_umschalten).pack(side="left", padx=(0, 6))
-        ttk.Button(plan_btns, text="AKTION ton/ton+video  (Rechtsklick)",
+        ttk.Button(plan_btns, text="AKTION ton/ton+video/hdr10  (Rechtsklick)",
                    style="Log.TButton",
                    command=self._aktion_umschalten).pack(side="left", padx=(0, 6))
         ttk.Button(plan_btns, text="💾 Plan speichern", style="Log.TButton",
@@ -538,9 +542,35 @@ class App(tk.Tk):
 
     def _aktion_umschalten(self):
         for i in self._sel_indices():
-            alt = (self.plan_zeilen[i].get("AKTION") or "ton").strip().lower()
-            self.plan_zeilen[i]["AKTION"] = "ton" if alt == "ton+video" else "ton+video"
+            zeile = self.plan_zeilen[i]
+            alt = (zeile.get("AKTION") or "ton").strip().lower()
+            # hdr10 gibt es nur fuer Dolby-Vision-Dateien
+            reihe = ["ton", "ton+video"]
+            if (zeile.get("HDR") or "") == "DolbyVision":
+                reihe.append("hdr10")
+            pos = reihe.index(alt) if alt in reihe else -1
+            zeile["AKTION"] = reihe[(pos + 1) % len(reihe)]
+            self._ersparnis_nachziehen(zeile)
             self._zeile_neu_zeichnen(i)
+        self._plan_summe()
+
+    # Ersparnis je AKTION, wie Filme_verkleinern.py sie beim Planen ablegt
+    SPART_JE_AKTION = {"ton": "SPART_TON", "ton+video": "SPART_VIDEO",
+                       "hdr10": "SPART_HDR10"}
+
+    def _ersparnis_nachziehen(self, zeile):
+        """SPART_GB und NEU_GB passend zur gewählten AKTION setzen.
+        Ältere Pläne ohne die SPART_*-Spalten bleiben unverändert."""
+        roh = (zeile.get(self.SPART_JE_AKTION.get(zeile.get("AKTION"), "")) or "").strip()
+        if not roh:
+            return
+        try:
+            spart = float(roh.replace(",", "."))
+            groesse = float((zeile.get("GROESSE_GB") or "").replace(",", "."))
+        except ValueError:
+            return
+        zeile["SPART_GB"] = f"{spart:.2f}".replace(".", ",")
+        zeile["NEU_GB"] = f"{groesse - spart:.2f}".replace(".", ",")
 
     def _rechtsklick_aktion(self, event):
         iid = self.tree.identify_row(event.y)
@@ -597,6 +627,8 @@ class App(tk.Tk):
             befehl += ["--limit", limit]
         if self.var_hwaccel.get():
             befehl.append("--hwaccel")
+        if modus == "planen" and self.var_dv_hdr10.get():
+            befehl.append("--dv-zu-hdr10")
         if self.var_arbeit_an.get() and self.var_arbeit.get().strip():
             befehl += ["--arbeitsordner", self.var_arbeit.get().strip()]
 
@@ -762,6 +794,7 @@ class App(tk.Tk):
             "arbeitsordner":    self.var_arbeit.get(),
             "arbeitsordner_an": self.var_arbeit_an.get(),
             "hwaccel":       self.var_hwaccel.get(),
+            "dv_zu_hdr10":   self.var_dv_hdr10.get(),
             "testlauf":      self.var_testlauf.get(),
         }
 

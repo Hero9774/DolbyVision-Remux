@@ -1,4 +1,5 @@
-﻿NR;MACHEN;AKTION;SPART_GB;GROESSE_GB;NEU_GB;VIDEO_MBIT;ZIEL_MBIT;AUFLOESUNG;HDR;PROFIL;CODEC;TONSPUREN;BEHALTE;WARNUNG;DATEI
-1;ja;ton+video;37,31;52,16;14,85;75,6;22,0;2160p;HDR10;;hevc;3;de/dts->eac3, en/truehd->eac3;HDR10 - nach dem Kodieren Bild pruefen;Beispielfilm A (2025)\Beispielfilm A (2025) 2160p DTSHD-MA.mkv
-2;ja;ton;8,12;61,40;53,28;58,2;22,0;2160p;DolbyVision;;hevc;4;de/truehd->eac3, en/eac3;Dolby Vision geht beim Kodieren verloren;Beispielfilm B (2024)\Beispielfilm B (2024) 2160p TrueHD.mkv
-3;nein;ton;0,21;7,90;7,69;9,8;9,0;1080p;SDR;;h264;2;de/ac3, en/aac;;Beispielfilm C (2019)\Beispielfilm C (2019) 1080p AC3.mkv
+﻿NR;MACHEN;AKTION;SPART_GB;GROESSE_GB;NEU_GB;VIDEO_MBIT;ZIEL_MBIT;AUFLOESUNG;HDR;PROFIL;CODEC;TONSPUREN;BEHALTE;WARNUNG;DATEI;SPART_TON;SPART_VIDEO;SPART_HDR10
+1;ja;ton+video;37,31;52,16;14,85;75,6;22,0;2160p;HDR10;;hevc;3;de/dts->eac3, en/truehd->eac3;HDR10 - nach dem Kodieren Bild pruefen;Beispielfilm A (2025)\Beispielfilm A (2025) 2160p DTSHD-MA.mkv;1,20;37,31;
+2;ja;hdr10;17,43;61,40;43,97;58,2;22,0;2160p;DolbyVision;7;hevc;4;de/truehd->eac3, en/eac3;;Beispielfilm B (2024)\Beispielfilm B (2024) 2160p TrueHD.mkv;8,12;31,60;17,43
+3;ja;hdr10;0,02;3,74;3,72;4,9;4,9;2160p;DolbyVision;5;hevc;2;de/eac3, en/eac3;Profil 5 - wird fuer HDR10 neu kodiert;Beispielfilm D (2026)\Beispielfilm D (2026) 2160p EAC3.mp4;0,00;0,02;0,02
+4;nein;ton;0,21;7,90;7,69;9,8;9,0;1080p;SDR;;h264;2;de/ac3, en/aac;;Beispielfilm C (2019)\Beispielfilm C (2019) 1080p AC3.mkv;0,21;-0,05;

@@ -451,6 +451,18 @@ When errors occur, it is always worth checking the log under `logs/`.
 
 ## Changelog
 
+### v5.14.1
+
+- **Shrink Movies: Dolby Vision → HDR10.** New plan action `hdr10` (only offered for Dolby Vision files; proposed automatically when planning with the new checkbox *"Dolby Vision → HDR10"* / `--dv-zu-hdr10`, otherwise selectable per movie with a right-click in the plan editor). Dolby Vision is gone afterwards — that is the point, so it is never chosen without being asked.
+  - **Profile 7 and 8** already carry a real HDR10 picture as base layer. Only the RPU and the enhancement layer are cut out (`-bsf:v dovi_split=mode=bl,dovi_rpu=strip=1`) — no re-encode, the picture stays bit-identical, HDR10 static metadata (mastering display, MaxCLL) is kept. `dovi_split` alone leaves the DOVI record in the container, `dovi_rpu=strip` alone leaves the Profile 7 enhancement layer in the stream; only the chain removes both.
+  - **Profile 5** has no HDR10 base layer (IPT-PQ-C2 colour space); simply dropping the RPU gives green/purple pictures. Here `libplacebo` (Vulkan) applies the RPU and outputs BT.2020/PQ, then `hevc_amf` re-encodes at the source bitrate (capped by the normal target). Checked frame by frame against the Dolby Vision rendering. Profile 5 is now also converted this way when `ton+video` is chosen — previously that would have written IPT pixels labelled as BT.2020.
+  - After the run the result is checked for a leftover DOVI record; an existing `<hdrtype>` in the NFO is updated when moving back, so the remux tool does not pick the file up as Dolby Vision again.
+- **Savings per action in the plan.** New columns `SPART_TON` / `SPART_VIDEO` / `SPART_HDR10`; switching the action in the plan editor now updates `SPART_GB` and `NEU_GB` and the total (before, the numbers stayed those of the originally proposed action). For Profile 7 the size of the enhancement layer is measured on three 8-second samples (20/50/80 %).
+- Shrink Movies copies `mov_text` subtitles from MP4 sources as SRT in copy runs too (Matroska does not accept `mov_text`).
+- New plan column `PROFIL` (Dolby Vision profile, e.g. 8.1, 7, 5).
+- Remux plausibility check: tolerance raised from 5 to 15 s — many rips lose a few seconds of audio at the very end of the credits.
+- `tools/neuremux_abgleich.py`: checks old MP4s against backed-up MKVs and remuxes them again.
+
 ### v5.14.0
 
 - **"Shrink Movies" button in the main window**, next to the video converter. It launches the standalone tool from the `Filme verkleinern` folder as its **own process** — deliberately not a sub-window, because both GUIs style `ttk` globally and would restyle each other inside one Tk interpreter. A second start is refused while the first one is still open (one `plan.csv`, one instance). Command-line use of the tool is unchanged.
