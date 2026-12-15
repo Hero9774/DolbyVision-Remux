@@ -219,7 +219,7 @@ VERLUSTFREI = {"truehd", "mlp", "flac", "pcm_s16le", "pcm_s24le",
 NUR_KOPIERBAR = {"ac4"}
 
 # Quell-Container, die beim Verkleinern zwangslaeufig auf .mkv wechseln
-# (das Ziel ist immer .mkv, siehe ausfuehren()).
+# (seit v5.14.2 bleibt das Ziel dann ebenfalls MP4, siehe ziel_endung()).
 MP4_ENDUNGEN = {".mp4", ".m4v"}
 
 SPRACH_ALIASSE = {
@@ -441,19 +441,13 @@ def video_modus(daten):
 
 def nur_umpacken(endung, aktion, ton_ersparnis):
     """
-    Wahr, wenn ein Lauf nur den Container wechseln wuerde, ohne ein Byte zu
-    sparen: MP4-Quelle (Ziel ist immer .mkv), reiner Ton-Durchgang und daran
-    nichts zu holen.
+    Wahr, wenn ein reiner Ton-Lauf an einer MP4 nichts sparen wuerde.
 
-    Das ist nicht bloss nutzlos, sondern schaedlich: beim Zurueckschieben
-    ordnet finde_originale() nur ueber den Namensstamm zu, die fertige .mkv
-    ersetzt also die Original-.mp4 und diese wird geloescht bzw. gesichert.
-    Aus einer von dv_remux_gui.py erzeugten Dolby-Vision-MP4 wuerde so wieder
-    eine MKV - genau die Richtung, gegen die das Remux-Werkzeug arbeitet.
-    Die DV-Signalisierung selbst uebersteht den Containerwechsel (ffmpeg 9.0
-    reicht den DOVI-Record beim Copy vollstaendig ins MKV durch, an einem
-    Fragment per ffprobe geprueft) - gesperrt wird wegen des Containers und
-    der geloeschten Quelle, nicht wegen DV-Verlust.
+    Bis v5.14.1 wurde jede Datei zur MKV, ein solcher Lauf haette eine
+    DV-MP4 also nur zurueck nach MKV umgepackt. Seit v5.14.2 bleibt MP4 MP4
+    (ziel_endung), der Lauf waere also nur noch nutzlos: die Datei wuerde
+    einmal komplett neu geschrieben und ersetzt das Original, ohne ein Byte
+    zu sparen. Die Sperre bleibt deshalb bestehen.
     """
     return (endung.lower() in MP4_ENDUNGEN and aktion == "ton"
             and ton_ersparnis <= 0)
@@ -627,8 +621,8 @@ def bewerte(datei, info, stufe, el_messen=False):
         # Neutral formuliert: die Warnung wandert in den Plan und bleibt dort
         # stehen, auch wenn im Editor auf ton+video umgestellt wird - dann
         # greift die Sperre nicht mehr und "gesperrt" waere gelogen.
-        warnungen.append("MP4 ohne Ton-Ersparnis - ein reiner Ton-Lauf wuerde "
-                         "nur nach MKV umpacken")
+        warnungen.append("MP4 ohne Ton-Ersparnis - ein reiner Ton-Lauf "
+                         "braechte nichts")
 
     return {
         "machen": machen,
@@ -678,15 +672,27 @@ def baue_befehl(quelle, ziel, daten, hwaccel=False):
     # (Encoder liefert 7 Frames, dann Stillstand; betrifft hevc_amf UND
     # libx265). Die Untertitel kommen in einem zweiten Copy-Durchgang dazu,
     # siehe baue_sub_merge_befehl().
+    mp4 = ist_mp4(ziel)
     if not kodieren:
-        befehl += ["-map", "0:s?", "-map", "0:t?"]
+        if mp4:
+            # MP4: nur Text-Untertitel (als mov_text), keine Anhaenge
+            for index, codec in daten.get("subs") or []:
+                if codec in TEXT_SUBS:
+                    befehl += ["-map", f"0:{index}"]
+        else:
+            befehl += ["-map", "0:s?", "-map", "0:t?"]
     befehl += ["-map_chapters", "0", "-map_metadata", "0",
                "-c", "copy"]
     if not kodieren:
-        # mov_text aus MP4-Quellen nimmt Matroska nicht per Copy an
-        for position, (_, codec) in enumerate(daten.get("subs") or []):
-            if codec in SUBS_NACH_SRT:
-                befehl += [f"-c:s:{position}", "srt"]
+        if mp4:
+            befehl += ["-c:s", "mov_text"]
+        else:
+            # mov_text aus MP4-Quellen nimmt Matroska nicht per Copy an
+            for position, (_, codec) in enumerate(daten.get("subs") or []):
+                if codec in SUBS_NACH_SRT:
+                    befehl += [f"-c:s:{position}", "srt"]
+    if mp4:
+        befehl += mp4_video_argumente(daten, modus)
 
     # --- Video ---
     if modus == "strip":
@@ -728,8 +734,12 @@ def baue_befehl(quelle, ziel, daten, hwaccel=False):
         befehl += leere_statistik_tags("v:0")
 
     # --- Ton ---
-    for position, (stream, modus) in enumerate(daten["gewaehlt"]):
-        if modus == "eac3":
+    for position, (stream, ton_modus) in enumerate(daten["gewaehlt"]):
+        codec = (stream.get("codec_name") or "").lower()
+        if (mp4 and ton_modus == "copy" and codec not in MP4_TON
+                and codec not in NUR_KOPIERBAR):
+            ton_modus = "eac3"      # DTS/TrueHD/FLAC/PCM vertraegt MP4 nicht
+        if ton_modus == "eac3":
             kanaele = int(stream.get("channels") or 6)
             befehl += [f"-c:a:{position}", "eac3",
                        f"-b:a:{position}", str(ziel_ton_bitrate(stream))]
@@ -766,6 +776,50 @@ def leere_statistik_tags(spur):
 # Text-Untertitel, die Matroska nicht aufnehmen kann - werden nach SRT gewandelt
 SUBS_NACH_SRT = {"mov_text", "tx3g", "text"}
 
+# Text-Untertitel, die sich in MP4 als mov_text ablegen lassen. Bild-
+# Untertitel (PGS, VobSub, DVB) kann MP4 nicht aufnehmen - die fallen weg.
+TEXT_SUBS = {"subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "tx3g", "text"}
+
+# Tonformate, die Hardware-Player in MP4 abspielen. Alles andere (DTS,
+# TrueHD, FLAC, PCM) wird bei MP4-Ziel nach E-AC3 gewandelt - DTS in MP4
+# laesst den LG die ganze Datei ablehnen (siehe CLAUDE.md).
+MP4_TON = {"aac", "ac3", "eac3", "mp3", "opus", "alac", "ac4"}
+
+
+def ziel_endung(quelle):
+    """
+    MP4 bleibt MP4, alles andere wird MKV. webOS erkennt HDR in MKV
+    unzuverlaessig - deshalb ist eine MP4 ueberhaupt erst entstanden, und
+    der Lauf darf sie nicht wieder zur MKV machen.
+    """
+    return ".mp4" if quelle.suffix.lower() in MP4_ENDUNGEN else ".mkv"
+
+
+def ist_mp4(pfad):
+    return Path(pfad).suffix.lower() in MP4_ENDUNGEN
+
+
+def mp4_video_argumente(daten, modus):
+    """
+    Was eine MP4 fuer den LG braucht:
+      * +faststart (moov vorn, sonst langes Warten beim Start/Spulen)
+      * bleibt Dolby Vision erhalten (reines Copy): "-strict unofficial",
+        sonst schreibt der MP4-Muxer die dvcC/dvvC-Box NICHT - an Do Not
+        Enter (P5) und Red One (P8.1) geprueft, mit dem Schalter landet die
+        32-Byte-Box korrekt im dvh1- bzw. hvc1-Entry. Das Sample-Entry der
+        Quelle wird dabei uebernommen.
+      * sonst (HDR10/SDR, neu kodiert oder DV entfernt) HEVC als hvc1
+    """
+    args = ["-movflags", "+faststart"]
+    if modus == "copy" and daten["hdr"] == "DolbyVision":
+        args += ["-strict", "unofficial"]
+    elif modus in ("encode", "p5"):
+        if ENCODER in ("hevc_amf", "libx265", "hevc_nvenc", "hevc_qsv"):
+            args += ["-tag:v", "hvc1"]
+    elif (daten.get("codec") or "") == "hevc":
+        args += ["-tag:v", "hvc1"]
+    return args
+
 
 def sub_streams_von(info):
     """[(index, codec_name)] aller Untertitelspuren aus einem ffprobe-Ergebnis."""
@@ -790,6 +844,17 @@ def baue_sub_merge_befehl(encodiert, quelle, ziel, subs):
     """
     befehl = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-stats",
               "-i", str(encodiert), "-i", str(quelle), "-map", "0"]
+    if ist_mp4(ziel):
+        # MP4: nur Text-Untertitel als mov_text, keine Anhaenge.
+        # Das Video ist hier immer neu kodiert, also hvc1 (bzw. avc1).
+        for index, codec in subs:
+            if codec in TEXT_SUBS:
+                befehl += ["-map", f"1:{index}"]
+        befehl += ["-c", "copy", "-c:s", "mov_text", "-movflags", "+faststart"]
+        if ENCODER in ("hevc_amf", "libx265", "hevc_nvenc", "hevc_qsv"):
+            befehl += ["-tag:v", "hvc1"]
+        befehl.append(str(ziel))
+        return befehl
     for index, _ in subs:
         befehl += ["-map", f"1:{index}"]
     befehl += ["-map", "1:t?", "-c", "copy"]
@@ -1019,12 +1084,13 @@ def ausfuehren(args, quelle_wurzel, ziel_wurzel):
         # bewusst eingetragenes "ton+video" laeuft also weiterhin.
         if nur_umpacken(quelle.suffix, daten["aktion"], daten["ton_ersparnis"]):
             sag(f"{kopf}\n      GESPERRT: MP4-Quelle ohne Ersparnis - der Lauf "
-                f"wuerde die Datei nur nach MKV umpacken und beim "
+                f"wuerde die Datei nur neu schreiben und beim "
                 f"Zurueckschieben das Original ersetzen")
             uebersprungen += 1
             continue
 
-        ziel = ziel_wurzel / Path(rel).with_suffix(".mkv")
+        endung = ziel_endung(quelle)
+        ziel = ziel_wurzel / Path(rel).with_suffix(endung)
         if ziel.exists() and ziel.stat().st_size > 0:
             sag(f"{kopf}\n      uebersprungen: gibt es im Zielordner schon")
             uebersprungen += 1
@@ -1086,11 +1152,14 @@ def ausfuehren(args, quelle_wurzel, ziel_wurzel):
         # Waehrend der Arbeit unter einem Zwischennamen speichern. Die Endung
         # muss .mkv bleiben, sonst weiss ffmpeg nicht, welches Format gemeint ist.
         temp_ordner = arbeit if arbeit is not None else ziel.parent
-        temp = temp_ordner / (ziel.stem + ".unfertig.mkv")
+        temp = temp_ordner / (ziel.stem + ".unfertig" + endung)
         befehl = baue_befehl(lese_quelle, temp, daten, hwaccel=args.hwaccel)
 
         subs = sub_streams_von(info)
-        merge_noetig = kodieren and (subs or hat_anhaenge(info))
+        if endung == ".mp4":
+            merge_noetig = kodieren and any(c in TEXT_SUBS for _, c in subs)
+        else:
+            merge_noetig = kodieren and (subs or hat_anhaenge(info))
 
         if args.testlauf:
             if args.arbeitsordner:
@@ -1100,7 +1169,7 @@ def ausfuehren(args, quelle_wurzel, ziel_wurzel):
             sag("      " + " ".join(f'"{t}"' if " " in t else t for t in befehl))
             if merge_noetig:
                 merge = baue_sub_merge_befehl(
-                    temp, quelle, ziel.with_name(ziel.stem + ".subs.mkv"), subs)
+                    temp, quelle, ziel.with_name(ziel.stem + ".subs" + endung), subs)
                 sag("      danach Untertitel dazu:")
                 sag("      " + " ".join(f'"{t}"' if " " in t else t for t in merge))
             continue
@@ -1144,7 +1213,7 @@ def ausfuehren(args, quelle_wurzel, ziel_wurzel):
         # siehe baue_befehl) - jetzt per Copy-Durchgang aus dem Original holen.
         if merge_noetig:
             sag("      uebernehme Untertitel aus dem Original ...")
-            temp2 = temp_ordner / (ziel.stem + ".subs.mkv")
+            temp2 = temp_ordner / (ziel.stem + ".subs" + endung)
             merge = baue_sub_merge_befehl(temp, lese_quelle, temp2, subs)
             erg2 = subprocess.run(merge)
             if (erg2.returncode == 0 and temp2.exists()
@@ -1425,7 +1494,7 @@ def zurueckschieben(args, quelle_wurzel, ziel_wurzel):
     dateien = sorted(
         p for p in ziel_wurzel.rglob("*")
         if p.is_file() and p.suffix.lower() in VIDEO_ENDUNGEN
-        and not p.name.lower().endswith(".unfertig.mkv"))
+        and not p.stem.lower().endswith((".unfertig", ".subs")))
     if args.filter:
         dateien = [p for p in dateien if args.filter.lower() in str(p).lower()]
     if args.limit:

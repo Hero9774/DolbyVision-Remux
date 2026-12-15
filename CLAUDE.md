@@ -13,7 +13,7 @@ python dv_remux_gui.py
 ## Zweck
 
 `dv_remux_gui.py` ist nur der Einstiegspunkt; die Logik liegt im Paket `dv_remux/`.
-Die Version steht an **einer** Stelle: `konstanten.py` → `VERSION` (aktuell **5.14.1**).
+Die Version steht an **einer** Stelle: `konstanten.py` → `VERSION` (aktuell **5.14.2**).
 
 Drei Betriebsmodi (Toggle-Buttons in der GUI, Config-Key `"modus"`):
 - **`"filme"`** – steuert `verarbeite_sammlung()`. `_sammle_filme()` akzeptiert
@@ -89,19 +89,22 @@ AKTION `hdr10` mit Profil 5 (siehe unten).
   (`BPS`, `NUMBER_OF_BYTES`, `_STATISTICS_*`) von neu kodierten Spuren, die
   sonst per `-map_metadata` die alte Datei beschreiben würden.
 
-- **Das Ziel ist immer `.mkv`** – auch bei `aktion="ton"`. Eine schon vom
-  Remux-Teil erzeugte DV-MP4 würde damit wieder zur MKV, und weil
-  `finde_originale()` nur über den **Namensstamm** zuordnet (Endung beliebig
-  aus `VIDEO_ENDUNGEN`), ersetzt die `.mkv` beim Zurückschieben die `.mp4`
-  und das Original wird gelöscht bzw. gesichert. Dagegen sperrt
-  `nur_umpacken()`: MP4-Quelle + reiner Ton-Lauf + `ton_ersparnis <= 0` →
-  `MACHEN=nein` im Plan **und** harter Skip im `--run`, damit ein
-  Umschalten im Plan-Editor die Sperre nicht aushebelt. Ein bewusst
-  eingetragenes `ton+video` läuft weiter. Die DV-Signalisierung selbst
-  übersteht MP4→MKV übrigens (ffmpeg 9.0 reicht den DOVI-Record beim Copy
-  vollständig durch, an einem Fragment per ffprobe geprüft) – gesperrt wird
-  wegen des Containerwechsels und der gelöschten Quelle, nicht wegen
-  DV-Verlust.
+- **MP4 bleibt MP4, alles andere wird MKV** (`ziel_endung()`, seit v5.14.2).
+  Bis v5.14.1 war das Ziel immer `.mkv` – webOS erkennt HDR in MKV aber
+  unzuverlässig, genau deshalb gibt es die MP4s überhaupt. Beim MP4-Ziel
+  (`mp4_video_argumente()`): `+faststart`; HEVC als `hvc1`; Text-Untertitel
+  als `mov_text`, Bild-Untertitel und Anhänge fallen weg; Tonspuren außerhalb
+  `MP4_TON` (DTS, TrueHD, FLAC, PCM) werden nach E-AC3 gewandelt.
+  **Bleibt Dolby Vision erhalten (reines Copy), braucht der MP4-Muxer
+  `-strict unofficial`** – ohne den Schalter schreibt ffmpeg 9.1 beim
+  MP4→MP4-Copy **keine** dvcC/dvvC-Box, die Datei ist dann stumm kein DV
+  mehr (an Do Not Enter P5 und Red One P8.1 geprüft; mit dem Schalter landet
+  die 32-Byte-Box korrekt in `dvh1` bzw. `hvc1`). `finde_originale()` ordnet
+  weiter über den Namensstamm zu, beim Zurückschieben wird das Original erst
+  beiseitegeräumt und dann ersetzt – gleicher Name ist also kein Problem.
+  `nur_umpacken()` sperrt weiter MP4-Quelle + reiner Ton-Lauf +
+  `ton_ersparnis <= 0` (Plan **und** harter Skip im `--run`): der Lauf würde
+  die Datei nur neu schreiben, ohne etwas zu sparen.
 - **Die NFO wird beim Zurückschieben nachgezogen**, nicht beim `--run`:
   solange die neue Datei in `Y:\_slim` liegt, ist die NFO neben dem Original
   ja korrekt. `aktualisiere_nfo()` in `Filme_verkleinern.py` (eigene Funktion,
@@ -185,7 +188,8 @@ AKTION `hdr10` mit Profil 5 (siehe unten).
   (OTI 0xA9); `-tag:a dtsc` lehnt der Muxer ab. Hardware-Player verweigern dann
   die **ganze Datei**, auch wenn sie DTS können. Deshalb `dts_audio_argumente()`
   → E-AC3 640k pro betroffener Spur, alle anderen bleiben `copy`.
-- Ein MP4→MP4-Remux verliert die DV-Signalisierung: Reparaturen immer aus der
+- Ein MP4→MP4-Remux verliert die DV-Signalisierung, wenn der Muxer nicht
+  `-strict unofficial` bekommt (siehe „Filme verkleinern"): Reparaturen immer aus der
   Original-MKV fahren.
 - **`injiziere_dvcc_box()` setzt moov am Dateiende voraus** und prüft das seit
   v5.9.1 auch. Sie schreibt moov an seine alte Position und ruft `truncate()` –

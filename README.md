@@ -451,6 +451,11 @@ When errors occur, it is always worth checking the log under `logs/`.
 
 ## Changelog
 
+### v5.14.2
+
+- **Shrink Movies keeps MP4 as MP4.** Until now every result was written as MKV, so a Dolby Vision or HDR10 MP4 came back as MKV — and webOS does not reliably detect HDR in MKV, which is the whole reason the MP4s exist. MP4 sources now stay MP4 (MKV sources stay MKV): HEVC tagged `hvc1`, `+faststart`, text subtitles as `mov_text` (picture-based subtitles and attachments cannot go into MP4), and DTS/TrueHD/FLAC/PCM converted to E-AC3.
+- **Dolby Vision survives MP4 → MP4.** The MP4 muxer only writes the `dvcC`/`dvvC` box with `-strict unofficial`; without it the copy silently loses Dolby Vision. Checked on a Profile 5 (`dvh1` + `dvcC`) and a Profile 8.1 file (`hvc1` + `dvvC`).
+
 ### v5.14.1
 
 - **Shrink Movies: Dolby Vision → HDR10.** New plan action `hdr10` (only offered for Dolby Vision files; proposed automatically when planning with the new checkbox *"Dolby Vision → HDR10"* / `--dv-zu-hdr10`, otherwise selectable per movie with a right-click in the plan editor). Dolby Vision is gone afterwards — that is the point, so it is never chosen without being asked.

@@ -1,8 +1,14 @@
 """
-dv_remux_gui.py  v5.14.1
+dv_remux_gui.py  v5.14.2
 ========================
 GUI tool: Dolby Vision MKV → MP4 remux + SRT subtitle extraction
 For Jellyfin / LG TV
+
+New in v5.14.2:
+  • Shrink Movies keeps MP4 sources as MP4 (webOS does not reliably detect
+    HDR in MKV). hvc1 tag, faststart, text subtitles as mov_text, DTS/TrueHD
+    converted to E-AC3. Dolby Vision kept in MP4 needs "-strict unofficial",
+    otherwise the MP4 muxer silently drops the dvcC/dvvC box.
 
 New in v5.14.1:
   • Shrink Movies: new plan action "hdr10" turns Dolby Vision into plain
