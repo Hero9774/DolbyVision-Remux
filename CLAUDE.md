@@ -8,12 +8,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 python dv_remux_gui.py
 ```
 
-**Voraussetzungen:** Python 3.8+, ffmpeg + ffprobe (nur im Echtlauf; im Simulationsmodus nicht nötig).
+**Voraussetzungen:** Python 3.8+, ffmpeg (nur im Echtlauf) + ffprobe (auch in der Simulation, siehe unten); dovi_tool 2.3.3+ in `tools/` nur für DV-Profil-7-Quellen.
 
 ## Zweck
 
 `dv_remux_gui.py` ist nur der Einstiegspunkt; die Logik liegt im Paket `dv_remux/`.
-Die Version steht an **einer** Stelle: `konstanten.py` → `VERSION` (aktuell **5.11.1**).
+Die Version steht an **einer** Stelle: `konstanten.py` → `VERSION` (aktuell **5.14.0**).
 
 Drei Betriebsmodi (Toggle-Buttons in der GUI, Config-Key `"modus"`):
 - **`"filme"`** – steuert `verarbeite_sammlung()`. `_sammle_filme()` akzeptiert
@@ -69,8 +69,24 @@ Re-Encode nach `Y:\_slim`) → `--zurueck --run` (fertige Dateien automatisch
 an die Originalstelle, Zuordnung über die gespiegelte Ordnerstruktur;
 Laufzeitprüfung ±2 s vor jedem Ersetzen). Die GUI ist ein
 Subprocess-Wrapper im Stil von `dv_remux/gui.py` mit Plan-Editor
-(MACHEN/AKTION direkt in der Tabelle umschalten). DV-Quellen werden nie
-neu kodiert, nur der Ton wird angefasst.
+(MACHEN/AKTION direkt in der Tabelle umschalten, Spalten per Klick auf den
+Kopf sortierbar – reine Anzeige, `plan.csv` bleibt in Planreihenfolge).
+DV-Quellen werden nie neu kodiert, nur der Ton wird angefasst.
+
+- **Start aus der Haupt-GUI** (seit v5.14.0): Button neben dem
+  Video-Konverter, `App._verkleinerer_oeffnen()` startet
+  `konstanten.VERKLEINERER_GUI` per `subprocess.Popen` als **eigenen
+  Prozess** – bewusst kein Toplevel, weil beide GUIs `ttk.Style` global
+  konfigurieren und sich im selben Tk-Interpreter gegenseitig umstylen
+  würden. Ein zweiter Start wird verweigert, solange der erste Prozess lebt
+  (eine `plan.csv`, eine Instanz).
+- **`--arbeitsordner`** (GUI: „Lokal arbeiten, Server entlasten"): kopiert
+  jeden Film vor dem Encode dorthin, encodet und mergt lokal und schiebt nur
+  das Ergebnis zurück. Zu wenig Platz / Ordner nicht erreichbar / Kopie
+  gescheitert → Rückfall auf die normale Arbeitsweise; das Original wird nur
+  gelesen. `leere_statistik_tags()` entfernt dabei die mkvmerge-Tags
+  (`BPS`, `NUMBER_OF_BYTES`, `_STATISTICS_*`) von neu kodierten Spuren, die
+  sonst per `-map_metadata` die alte Datei beschreiben würden.
 
 - **Das Ziel ist immer `.mkv`** – auch bei `aktion="ton"`. Eine schon vom
   Remux-Teil erzeugte DV-MP4 würde damit wieder zur MKV, und weil
@@ -262,15 +278,20 @@ dem Verwerfen des Enhancement-Layers stimmt der 8.1-Record.
 
 `konvertiere_dv_p7_zu_p8()` (pipeline.py) baut die MP4 **selbst** zusammen und setzt
 die Box – im Profil-7-Zweig also weder `remux_zu_mp4()` noch `nachbearbeite_dv_mp4()`
-zusätzlich aufrufen. Fehlt dovi_tool, bleibt `ist_p7` False und es läuft der normale
-Remux; die Signalisierung ist dann möglicherweise nicht korrekt, das ist im Log
-vermerkt und bislang **nicht an echter Hardware geprüft**.
+zusätzlich aufrufen. **Fehlt dovi_tool, wird eine Profil-7-Quelle seit v5.12.1
+übersprungen** (`worker.p7_detected_no_tool`) – ein Remux ohne RPU-Konvertierung
+ergäbe genau die unbrauchbare „Box 8.1 + RPU 7"-Datei aus dem Abschnitt unten.
+Der Profil-7→8.1-Weg ist bislang **nicht am LG G4 geprüft** (nur per ffprobe und
+RPU-Gegenprüfung).
 
 Ab FFmpeg 9.0 gibt es für den EL-Auswurf alternativ den Bitstream-Filter
 `dovi_split=mode=bl_rpu`. Der ersetzt aber nur Schritt 1+2a, nicht die
 RPU-Konvertierung – dovi_tool bleibt nötig.
 
 `tools/dv_profil_scan.py` listet auf, welche Profile in einer Bibliothek vorkommen.
+Seit v5.12.1 findet es außerdem Bestands-MP4s mit Box 8.1 + RPU 7 (die kaputten
+Dateien aus dem nächsten Abschnitt) – die müssen aus der Original-MKV neu gebaut
+werden, an der MP4 gibt es nichts zu reparieren.
 
 ### dovi_tool: `--edit-config` hebelt `-m` aus (seit v5.12.1 entschärft)
 
@@ -316,13 +337,35 @@ Der Worker `verarbeite_sammlung()` läuft in einem eigenen Thread und durchläuf
 
 1. `movie.nfo` einlesen → HDR-Typ prüfen (`hdrtype = "dolbyvision"`)
 2. `.mkv`-Datei im Ordner finden
-3. **Remux** via ffmpeg: `ffmpeg -i input.mkv -c copy -tag:v hvc1 -map 0:v -map 0:a -movflags +faststart output.mp4`
-   (bei DV-Profil-5-Quellen `-tag:v dvh1` statt `hvc1`, siehe oben)
+3. **Remux** via ffmpeg: `ffmpeg -i input.mkv -c copy -tag:v hvc1 -map 0:v -map 0:a:N … -movflags +faststart output.mp4`
+   (bei DV-Profil-5-Quellen `-tag:v dvh1` statt `hvc1`, siehe oben). Welche
+   Tonspuren gemappt werden, entscheidet `plane_audio_spuren()` – siehe
+   „TrueHD-Rettungsfall" unten
 4. Optional: **Untertitel** als `.srt` extrahieren (nur Text-Codecs: subrip, ass, ssa, webvtt, mov_text, text, srt)
 5. Optional: **Untertitel einbetten** (`embed_subs`) – SRT-Streams als `-c:s mov_text` in die MP4 mappen
 6. Optional: **`movie.nfo` aktualisieren** – `original_filename` (.mkv → .mp4) und `<subtitle>`-Einträge in `<streamdetails>` neu schreiben; Backup als `movie.nfo.bak`
 
 HDR-Typ-Prüfung: primär aus `movie.nfo` (`lese_hdrtype_aus_nfo()`), alternativ direkt aus MKV-Metadaten via ffprobe DOVI side-data (`ermittle_hdrtype_aus_mkv()`).
+
+## TrueHD-Rettungsfall (seit v5.13.0)
+
+TrueHD fliegt grundsätzlich aus der MP4 (im MP4-Container experimentell, LG-TV
+und Jellyfin spielen es nicht). **Verlöre eine Sprache dadurch ihre letzte
+Tonspur**, behält `plane_audio_spuren()` (pipeline.py) genau **eine** TrueHD-Spur
+dieser Sprache und gibt ihren Index als `rettungs_indizes` zurück; der Aufrufer
+reicht sie an `dts_audio_argumente(..., wandel_indizes=…)` weiter, das sie nach
+E-AC3 640k wandelt. ffmpeg kann kein Atmos/JOC encodieren: der Objektton geht
+verloren, 7.1 wird auf 5.1 heruntergemischt. E-AC3-Atmos-Quellen sind nicht
+betroffen, die werden weiter 1:1 kopiert.
+
+- Gilt für den normalen Remux **und** beide DV-Konvertierungspfade – die
+  Entscheidung liegt deshalb zentral in `plane_audio_spuren()`, nicht in den
+  einzelnen Pfaden.
+- `remux_zu_mp4()` plant das Audio-Mapping vorab, statt den ersten
+  ffmpeg-Lauf an TrueHD scheitern zu lassen. Der alte Retry bleibt als Netz
+  für Läufe ohne ffprobe.
+- Die Sprache kommt aus `ermittle_audio_streams()` (Feld `sprache`); Spuren
+  ohne Sprach-Tag zählen gemeinsam als `und`.
 
 ## Threading-Modell
 

@@ -42,18 +42,22 @@ GUI tool for **batch-remuxing Dolby Vision MKV files to MP4** — without re-enc
 - **DTS → E-AC3** — DTS cannot be stored in MP4 in a way hardware players accept; the affected tracks are converted to E-AC3 640k while everything else is copied unchanged
 - **faststart + mp42** — moves the `moov` atom before `mdat` and sets `major_brand` to `mp42` for optimal player compatibility
 - **DV Profile 5 stays Profile 5** — signalled honestly as `dvh1` / `dvcC` with `compat_id=0` instead of being mislabelled as 8.1 (see [DV Profile 5](#dv-profile-5-is-kept-as-profile-5-since-v592))
+- **DV Profile 7 → 8.1** — dual-layer sources (UHD Blu-ray rips) are converted to single-layer Profile 8.1 with `dovi_tool`; the result is read back and rejected if the RPU is not really single-layer (see [DV Profile 7](#dv-profile-7-is-converted-to-profile-81-since-v5100))
+- **TrueHD rescue** — TrueHD is dropped from the MP4, but a language that would lose its last audio track keeps one TrueHD track converted to E-AC3 640k
+- **Plausibility check** — after every remux the video and audio lengths are compared; truncated files are flagged as a warning instead of being reported as a success
 - **Three modes:**
   - **Movies** — processes all subfolders of a root directory (one MKV per folder)
   - **Series** — recursive processing of season/episode structures
   - **Folder** — processes exactly one single movie folder (direct selection)
 - **Process locally (offload NAS)** — moves the source to a local working folder, runs the whole pipeline there, and transfers only the finished MP4 back to the NAS
+- **Shrink Movies (separate tool)** — button in the main window that starts the `Filme verkleinern` tool as its own program: cleans up audio tracks and optionally re-encodes oversized movies
 - **Video converter (sub-program)** — scans a folder, reports the resolution of every video file and converts everything that is not an MP4 into an LG-TV-friendly MP4, hardware-accelerated via **AMD AMF** (`h264_amf` / `hevc_amf`)
 - **Subtitle extraction** as external `.srt` files (subrip, ass, ssa, webvtt, mov_text, srt)
 - **Embed subtitles** as `mov_text` directly in the MP4
 - **NFO update** (tinyMediaManager-compatible) including a backup as `movie.nfo.bak`
 - **Multilingual UI** (German / English) — switchable live via a dropdown
 - **Simulation mode** — a complete preview without touching any files
-- **Rollback / undo** — created files are removed automatically on abort or error
+- **Rollback / undo** — created files are removed automatically when you cancel a run; a failed single file is cleaned up on its own and its original MKV moved back
 - **Live progress**, colored log, separate per-step progress
 - **Dark theme** (GitHub color scheme)
 
@@ -64,11 +68,11 @@ GUI tool for **batch-remuxing Dolby Vision MKV files to MP4** — without re-enc
 | Component | Version | Note |
 |---|---|---|
 | Python | 3.8+ | `tkinter` is included |
-| ffmpeg | current | only needed for real runs |
-| ffprobe | current | only needed for real runs |
-| dovi_tool | — | **no longer used** since v5.9.2; the GUI still shows its status |
+| ffmpeg | current (tested with 9.0) | only needed for real runs |
+| ffprobe | current | needed for real runs **and** simulation (Dolby Vision detection) |
+| dovi_tool | 2.3.3+ | only for **Profile 7** sources; without it those files are skipped |
 
-In **simulation mode**, neither ffmpeg nor ffprobe is required — ideal for testing the pipeline.
+In **simulation mode**, ffmpeg is not required — but ffprobe is, because the Dolby Vision detection runs there too.
 
 ffmpeg download: <https://ffmpeg.org/download.html>
 
@@ -340,7 +344,7 @@ An example file is available in [`dv_remux_config.example.json`](dv_remux_config
 
 ## How does the remux work?
 
-### Normal DV path (Profile 7 / 8)
+### Normal DV path (Profile 8 / 10)
 
 The remux process runs in **three phases**:
 
@@ -353,7 +357,7 @@ ffmpeg -i "input.mkv" -c copy -tag:v hvc1 -map 0:v -map 0:a "output.mp4"
 |---|---|
 | `-c copy` | Copy streams 1:1 — no re-encoding, no quality loss |
 | `-tag:v hvc1` | Set the HEVC codec tag to `hvc1` (LG TV expects this instead of `hev1`) |
-| `-map 0:v -map 0:a` | Keep only video and audio streams |
+| `-map 0:v -map 0:a:N …` | Keep only video and the selected audio tracks (TrueHD is left out, see the TrueHD rescue below) |
 
 | `-aspect W:H` | Only for slightly anamorphic sources — see below |
 | `-c:a:N eac3 -b:a:N 640k` | Only for DTS tracks — see below |
@@ -372,6 +376,10 @@ The tool navigates the path `trak → mdia → minf → stbl → stsd → hvc1/d
 
 `moov` is moved before `mdat` and `major_brand` is set to `mp42`. The `stco`/`co64` chunk offsets are corrected accordingly.
 
+**TrueHD.** TrueHD inside MP4 is experimental and hardware players do not play it, so TrueHD tracks are left out. If that would leave a language without any audio track, exactly one TrueHD track of that language is kept and converted to E-AC3 640k (since v5.13.0). ffmpeg cannot encode Atmos, so the object audio is lost; the 5.1 channel bed survives.
+
+**Plausibility check** (since v5.12.0). ffmpeg can finish with exit code 0 and still leave an incomplete file. After every remux the MP4's video length is compared with the source, and every audio track with the MP4's own video (tolerance 5 s). A mismatch is logged as a warning, the MP4 is kept, and the final status turns yellow.
+
 Subtitle streams are handled separately:
 
 - With **"Subtitles .srt"**, extracted via `ffmpeg -map 0:s:N -c:s srt` as an external file.
@@ -389,6 +397,12 @@ Detection is two-stage:
 2. **Fallback:** ffprobe side-data of the video stream (`DOVI configuration record`).
 
 If no NFO exists or no DV is detected, the movie is marked as `[SKIP]` in the log.
+
+### DV Profile 7 is converted to Profile 8.1 (since v5.10.0)
+
+Profile 7 (dual-layer, the usual shape of a UHD Blu-ray rip) carries an enhancement layer that MP4 players cannot use. `dovi_tool -m 2 convert --discard` drops it and rewrites the RPU as single-layer 8.1. This is honest, unlike Profile 5: the Profile 7 base layer already *is* BT.2020/PQ. The MP4 gets `hvc1` with a `dvvC` box.
+
+Since v5.12.1 the converted RPU is read back, because `dovi_tool` 2.3.3 silently ignores `-m` when `--edit-config` is used. Without `dovi_tool` in `tools/`, Profile 7 files are skipped. This path has not yet been verified on real TV hardware.
 
 ### DV Profile 5 is kept as Profile 5 (since v5.9.2)
 
@@ -436,6 +450,34 @@ When errors occur, it is always worth checking the log under `logs/`.
 ---
 
 ## Changelog
+
+### v5.14.0
+
+- **"Shrink Movies" button in the main window**, next to the video converter. It launches the standalone tool from the `Filme verkleinern` folder as its **own process** — deliberately not a sub-window, because both GUIs style `ttk` globally and would restyle each other inside one Tk interpreter. A second start is refused while the first one is still open (one `plan.csv`, one instance). Command-line use of the tool is unchanged.
+
+### v5.13.0
+
+- **TrueHD rescue instead of silent audio loss.** TrueHD is still dropped from the MP4 (hardware players do not play it there). But if that would leave a language without any audio track, exactly one TrueHD track of that language is kept and converted to **E-AC3 640k**. ffmpeg cannot encode Atmos/JOC, so the object audio is lost while the 5.1 channel bed survives (7.1 is downmixed). E-AC3 Atmos sources are unaffected and still copied 1:1. Applies to the normal remux and both Dolby Vision conversion paths.
+- The audio layout is now planned up front when ffprobe is available, instead of letting the first ffmpeg run fail on TrueHD and retrying. The retry remains as a safety net for runs without ffprobe.
+
+### v5.12.1
+
+- **Fixed: the Profile 7 → 8.1 conversion silently did nothing.** `dovi_tool` 2.3.3 ignores the `-m` switch as soon as `--edit-config` is passed — no message, exit code 0. The enhancement layer was dropped, but the RPU stayed dual-layer while the `dvvC` box claimed Profile 8.1. An LG G4 refuses such files entirely. The mode now goes into the JSON config itself. Files built by an earlier version must be rebuilt from the original MKV.
+- Step 2 no longer trusts the exit code or the file size: the RPU of the result is read back (`dv_remux/rpu_analyse.py`) and the step fails hard unless it really is single-layer.
+- A Profile 7 source is now **skipped** when `dovi_tool` is missing, instead of producing an MP4 that is known not to play.
+- `tools/dv_profil_scan.py` also finds existing MP4s with a Profile 8.1 box but a Profile 7 RPU.
+- Log files: the step marker was written as `SIM:`, so every step of a real run read like a simulation. It is `SCHRITT:` now.
+
+### v5.12.0
+
+- **Plausibility check after every remux.** ffmpeg can write an incomplete file and still exit with code 0 — one real run left five MP4s whose audio ended 13 to 95 minutes before the picture, and one with only 17 of 161 minutes of video, while the log said "success" every time. The MP4's video length is now compared with the source, and every audio track with the MP4's own video (tolerance 5 s). A hit is a **warning**, not an error: the MP4 is kept and the final status turns yellow instead of green. Subtitles are deliberately not checked.
+- The faststart step no longer swallows a premature end of file while copying the video data. It used to replace the original with the truncated copy and report success.
+- **Shrink Movies** tool (`Filme verkleinern/`): optional local working folder, NFO update when moving finished files back, a lock against repacking DV MP4s into MKV without any saving, sortable plan table.
+
+### v5.11.1
+
+- `hevc_amf` wrote HEVC level 5.2 into the header even at 1080p; the LG G4 refuses such files. Both encode paths (video converter and Shrink Movies) now set `-level 5.1 -tier main`.
+- Video converter: watchdog against silently hanging ffmpeg runs (5 minutes without output → stop → normal fallback chain). The stop button now also reacts while ffmpeg is silent.
 
 ### v5.11.0
 
@@ -566,7 +608,7 @@ Bug-fix release — no new features apart from the converter's info button. Full
 
 | Component | Author | License | Use |
 |---|---|---|---|
-| [dovi_tool](https://github.com/quietvoid/dovi_tool) | quietvoid | GPL v3.0 or later | formerly DV Profile 5 → Profile 8; unused since v5.9.2 |
+| [dovi_tool](https://github.com/quietvoid/dovi_tool) | quietvoid | GPL v3.0 or later | DV Profile 7 → Profile 8.1 (since v5.10.0); no longer used for Profile 5 |
 
 dovi_tool is **not included in the repository**. Download: <https://github.com/quietvoid/dovi_tool/releases>
 
