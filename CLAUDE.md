@@ -281,8 +281,9 @@ die Box – im Profil-7-Zweig also weder `remux_zu_mp4()` noch `nachbearbeite_dv
 zusätzlich aufrufen. **Fehlt dovi_tool, wird eine Profil-7-Quelle seit v5.12.1
 übersprungen** (`worker.p7_detected_no_tool`) – ein Remux ohne RPU-Konvertierung
 ergäbe genau die unbrauchbare „Box 8.1 + RPU 7"-Datei aus dem Abschnitt unten.
-Der Profil-7→8.1-Weg ist bislang **nicht am LG G4 geprüft** (nur per ffprobe und
-RPU-Gegenprüfung).
+
+**Der Profil-7→8.1-Weg ist am LG G4 verifiziert** (15.12.2026, Stand v5.14.0):
+die umgewandelte MP4 läuft dort mit Dolby Vision.
 
 Ab FFmpeg 9.0 gibt es für den EL-Auswurf alternativ den Bitstream-Filter
 `dovi_split=mode=bl_rpu`. Der ersetzt aber nur Schritt 1+2a, nicht die
