@@ -442,7 +442,10 @@ def konvertiere_dv_p7_zu_p8(
 
       Schritt 1: HEVC-Stream extrahieren (BL + EL + RPU, ffmpeg -c:v copy)
       Schritt 2: dovi_tool -m 2 convert --discard  (+ CMv4.0-Metadaten)
-      Schritt 3: MP4 zusammensetzen – 'hvc1', kein faststart
+      Schritt 3: Bild-MP4 aus dem Rohstrom (nur Video)
+      Schritt 3b: Video-Zeitstempel aus der MKV in die Bild-MP4 schreiben
+      Schritt 3c: Bild-MP4 + Ton aus der MKV zur Ziel-MP4 mischen – 'hvc1',
+                  kein faststart
       Schritt 4: dvvC-Box injizieren, falls ffmpeg sie nicht selbst geschrieben hat
       Schritt 5: faststart – moov vor mdat, major_brand mp42
 
@@ -474,9 +477,11 @@ def konvertiere_dv_p7_zu_p8(
     tmp_hevc_p8    = tmp_dir / f"_dv_remux_{mp4_pfad.stem}_p7_p8.hevc"
     tmp_editor_cfg = tmp_dir / f"_dv_remux_{mp4_pfad.stem}_p7_editor.json"
     tmp_zeiten     = tmp_dir / f"_dv_remux_{mp4_pfad.stem}_p7_zeiten.txt"
+    tmp_bild_mp4   = tmp_dir / f"_dv_remux_{mp4_pfad.stem}_p7_bild.mp4"
 
     def cleanup():
-        for tmp in (tmp_hevc, tmp_hevc_p8, tmp_editor_cfg, tmp_zeiten):
+        for tmp in (tmp_hevc, tmp_hevc_p8, tmp_editor_cfg, tmp_zeiten,
+                    tmp_bild_mp4):
             try:
                 tmp.unlink(missing_ok=True)
             except Exception:
@@ -644,14 +649,63 @@ def konvertiere_dv_p7_zu_p8(
                   sar=f"{sar_z}:{sar_n}",
                   breite=geometrie["breite"], hoehe=geometrie["hoehe"])
 
-        # Kein +faststart: moov muss am Dateiende liegen, sonst kann Schritt 4
-        # die Box nicht injizieren (siehe injiziere_dvcc_box).
-        befehl3 = ([str(ffmpeg), "-i", str(tmp_hevc_p8), "-i", str(mkv_pfad),
-                    "-map", "0:v:0"] + audio_maps
-                   + ["-c", "copy", "-strict", "unofficial", "-tag:v", "hvc1"]
-                   + audio_codec_args + anamorph + ["-y", str(mp4_pfad)])
+        # Erst NUR das Bild in eine eigene MP4. Der Rohstrom aus dovi_tool hat
+        # keine Zeitstempel; mischt man den Ton gleich mit dazu, kann ffmpeg
+        # Bild und Ton nicht nach der Zeit verzahnen und hängt fast den
+        # gesamten Ton als einen Block ans Dateiende (gefunden 16.12.2026 an
+        # Mission: Impossible 1996, ab 0,26 s lag aller Ton hinter 46,7 GB
+        # Bild). Ein Player am Netz müsste dann an zwei weit entfernten
+        # Stellen gleichzeitig lesen – am LG G4 kam kein Ton, Spulen ging nicht.
+        befehl3 = [str(ffmpeg), "-i", str(tmp_hevc_p8), "-map", "0:v:0",
+                   "-c", "copy", "-strict", "unofficial", "-tag:v", "hvc1",
+                   "-y", str(tmp_bild_mp4)]
         code, stderr3 = _ffmpeg_mit_fortschritt(
-            befehl3, log_q, task_q, log_zeilen, stopp_event, 50, 93,
+            befehl3, log_q, task_q, log_zeilen, stopp_event, 50, 70,
+            prog_loggen=True)
+        if code is None:
+            return abbruch()
+        if code != 0:
+            for z in stderr3[-15:]:
+                if z.strip():
+                    log_q.put(("ERR", f"     {z}"))
+                    log_zeilen.append(f"     {z}")
+            melde("ERR", "p7p8.step3_failed")
+            cleanup()
+            return False
+
+        # Umgewandelter Rohstrom steckt jetzt in der Bild-MP4
+        tmp_hevc_p8.unlink(missing_ok=True)
+
+        # ── Schritt 3b: Video-Zeitstempel aus der MKV übernehmen ───────────
+        # Ohne das fehlt die ctts-Box und die B-Frames tragen ihre Zeiten in
+        # Decodier-Reihenfolge – siehe dv_remux/zeitstempel.py.
+        try:
+            pts_quelle, zeitbasis = lese_framecrc_pts(tmp_zeiten)
+            fehler_zs = uebernehme_video_zeitstempel(
+                tmp_bild_mp4, pts_quelle, zeitbasis,
+                quelle_start=_startzeit_ticks(ffprobe, mkv_pfad, zeitbasis))
+        except Exception as e:
+            fehler_zs = f"{type(e).__name__}: {e}"
+        if fehler_zs:
+            melde("ERR", "p7p8.zeitstempel_failed", fehler=fehler_zs)
+            cleanup()
+            return False
+        melde("OK", "p7p8.zeitstempel_ok", anzahl=len(pts_quelle))
+
+        if stopp_event and stopp_event.is_set():
+            return abbruch()
+
+        # ── Schritt 3c: Bild + Ton zur Ziel-MP4 mischen ────────────────────
+        # Jetzt tragen beide Seiten echte Zeitstempel, ffmpeg verzahnt sauber.
+        # Kein +faststart: moov muss am Dateiende liegen, sonst kann Schritt 4
+        # die Box nicht injizieren (siehe injiziere_dvcc_box). Meist schreibt
+        # ffmpeg dank "-strict unofficial" die dvvC-Box aber schon selbst.
+        befehl3c = ([str(ffmpeg), "-i", str(tmp_bild_mp4), "-i", str(mkv_pfad),
+                     "-map", "0:v:0"] + audio_maps
+                    + ["-c", "copy", "-strict", "unofficial", "-tag:v", "hvc1"]
+                    + audio_codec_args + anamorph + ["-y", str(mp4_pfad)])
+        code, stderr3 = _ffmpeg_mit_fortschritt(
+            befehl3c, log_q, task_q, log_zeilen, stopp_event, 70, 93,
             prog_loggen=True)
         if code is None:
             return abbruch()
@@ -665,25 +719,7 @@ def konvertiere_dv_p7_zu_p8(
             mp4_pfad.unlink(missing_ok=True)
             return False
 
-        # Umgewandelter Rohstrom steckt jetzt in der MP4 – Platz für faststart
-        tmp_hevc_p8.unlink(missing_ok=True)
-
-        # ── Schritt 3b: Video-Zeitstempel aus der MKV übernehmen ───────────
-        # Ohne das fehlt die ctts-Box und die B-Frames tragen ihre Zeiten in
-        # Decodier-Reihenfolge – siehe dv_remux/zeitstempel.py.
-        try:
-            pts_quelle, zeitbasis = lese_framecrc_pts(tmp_zeiten)
-            fehler_zs = uebernehme_video_zeitstempel(
-                mp4_pfad, pts_quelle, zeitbasis,
-                quelle_start=_startzeit_ticks(ffprobe, mkv_pfad, zeitbasis))
-        except Exception as e:
-            fehler_zs = f"{type(e).__name__}: {e}"
-        if fehler_zs:
-            melde("ERR", "p7p8.zeitstempel_failed", fehler=fehler_zs)
-            cleanup()
-            mp4_pfad.unlink(missing_ok=True)
-            return False
-        melde("OK", "p7p8.zeitstempel_ok", anzahl=len(pts_quelle))
+        tmp_bild_mp4.unlink(missing_ok=True)
 
         # ── Schritt 4: dvvC-Box ────────────────────────────────────────────
         task_q.put({"schritt": t("p7p8.taskstep4"), "sub_prog": 93})

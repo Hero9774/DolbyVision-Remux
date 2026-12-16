@@ -333,6 +333,17 @@ dem ersten 5-Bild-GOP verrutscht – fast jedes Bild falsch); `dovi_rpu`-BSF
 die Zeiten sortiert aus, die Decodier-Reihenfolge fehlt). Betroffen war im
 Bestand (Scan 16.12.2026) nur Mission: Impossible 1996 – inzwischen neu gebaut. Achtung beim Scannen: eine fehlende ctts ist nur bei Video **mit** B-Frames ein Fehler; re-encodete Dateien aus „Filme verkleinern" (hevc_amf, `has_b_frames=0`) brauchen keine.
 
+**Zweiter Fehler derselben Herkunft: der Ton lag als Block am Dateiende**
+(gefunden 16.12.2026, nachdem der LG an der ersten v5.14.3-Datei keinen Ton
+mehr spielte und Spulen weiter nicht ging). Weil der Rohstrom keine
+Zeitstempel hat, konnte ffmpeg in Schritt 3 Bild und Ton nicht verzahnen:
+ab 0,26 s lag der gesamte Ton hinter 46,7 GB Bild – schon in der Datei vor
+v5.14.3. Seit dem Umbau muxt Schritt 3 nur das Bild in eine Zwischen-MP4,
+3b schreibt dort die Zeitstempel, 3c mischt Bild-MP4 + Ton aus der MKV zur
+Ziel-MP4. Prüfen: Chunk-Offsets (`co64`) von Bild und Ton vergleichen – bei
+sauber verzahnten Dateien liegen Ton- und Bild-Chunks derselben Filmzeit
+weniger als eine Sekunde auseinander.
+
 Ab FFmpeg 9.0 gibt es für den EL-Auswurf alternativ den Bitstream-Filter
 `dovi_split=mode=bl_rpu`. Der ersetzt aber nur Schritt 1+2a, nicht die
 RPU-Konvertierung – dovi_tool bleibt nötig.
