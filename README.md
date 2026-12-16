@@ -451,6 +451,14 @@ When errors occur, it is always worth checking the log under `logs/`.
 
 ## Changelog
 
+### v5.14.3
+
+- **Dolby Vision Profile 7 → 8.1 MP4s now have correct frame timestamps.** The MP4 was built from a raw HEVC stream that carries no timestamps, so every frame got its decode time as display time and the `ctts` box was missing. PC players hide this, but the LG G4 stalled and restarted when seeking. The tool now records each frame's timestamp from the MKV while extracting the stream and writes the timing tables back into the MP4, checking every frame against the source. Profile 7 films converted with older versions should be rebuilt from the original MKV.
+- **Profile 7 intermediate files no longer land on C:.** They now go next to the target MP4 (the local working folder if enabled), after a free-space check, and are deleted as soon as they are no longer needed.
+- **Stop no longer deletes finished films.** When the original MKV was set to be deleted, pressing Stop rolled back every MP4 of the run – including films whose MKV was already gone. Those MP4s are now kept.
+- **Profile 5 keeps `dvh1` on retry.** If embedding subtitles failed, the retry silently fell back to `hvc1`, which the LG G4 rejects for Profile 5.
+- **Log window is capped at 5000 lines** so long runs no longer slow the GUI down; the log file stays complete.
+
 ### v5.14.2
 
 - **Shrink Movies keeps MP4 as MP4.** Until now every result was written as MKV, so a Dolby Vision or HDR10 MP4 came back as MKV — and webOS does not reliably detect HDR in MKV, which is the whole reason the MP4s exist. MP4 sources now stay MP4 (MKV sources stay MKV): HEVC tagged `hvc1`, `+faststart`, text subtitles as `mov_text` (picture-based subtitles and attachments cannot go into MP4), and DTS/TrueHD/FLAC/PCM converted to E-AC3.

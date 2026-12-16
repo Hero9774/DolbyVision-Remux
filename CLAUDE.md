@@ -13,7 +13,7 @@ python dv_remux_gui.py
 ## Zweck
 
 `dv_remux_gui.py` ist nur der Einstiegspunkt; die Logik liegt im Paket `dv_remux/`.
-Die Version steht an **einer** Stelle: `konstanten.py` → `VERSION` (aktuell **5.14.2**).
+Die Version steht an **einer** Stelle: `konstanten.py` → `VERSION` (aktuell **5.14.3**).
 
 Drei Betriebsmodi (Toggle-Buttons in der GUI, Config-Key `"modus"`):
 - **`"filme"`** – steuert `verarbeite_sammlung()`. `_sammle_filme()` akzeptiert
@@ -301,6 +301,8 @@ werden" (siehe die Warnung an `konvertiere_dv_p5_zu_p8`, die deshalb tot ist und
 nicht reaktiviert werden darf). Bei Profil 7 ist der Basislayer schon HDR10; nach
 dem Verwerfen des Enhancement-Layers stimmt der 8.1-Record.
 
+Seine Zwischendateien (Rohstrom mit EL, umgewandelter Strom, Zeitstempel) legt der Profil-7-Weg seit v5.14.3 **neben die Ziel-MP4** (lokaler Arbeitsordner bzw. Filmordner), nicht mehr in den Windows-Temp-Ordner auf C:, und prüft vorher `P7_PLATZ_FAKTOR` × MKV-Größe freien Platz. Beide Rohströme werden gelöscht, sobald sie nicht mehr gebraucht werden.
+
 `konvertiere_dv_p7_zu_p8()` (pipeline.py) baut die MP4 **selbst** zusammen und setzt
 die Box – im Profil-7-Zweig also weder `remux_zu_mp4()` noch `nachbearbeite_dv_mp4()`
 zusätzlich aufrufen. **Fehlt dovi_tool, wird eine Profil-7-Quelle seit v5.12.1
@@ -309,6 +311,38 @@ ergäbe genau die unbrauchbare „Box 8.1 + RPU 7"-Datei aus dem Abschnitt unten
 
 **Der Profil-7→8.1-Weg ist am LG G4 verifiziert** (15.12.2026, Stand v5.14.0):
 die umgewandelte MP4 läuft dort mit Dolby Vision.
+
+**Bis v5.14.2 fehlte in diesen MP4s die `ctts`-Box** (gefunden 16.12.2026 an
+Mission: Impossible 1996). Schritt 3 muxt den **rohen** HEVC-Strom aus
+dovi_tool – der hat keine Zeitstempel, ffmpeg meldet „Timestamps are unset"
+und setzt pts = dts in Decodier-Reihenfolge. Bei B-Frames stehen die
+Anzeigezeiten dann falsch; PC-Player sortieren das still um, der LG G4 bleibt
+hängen und startet beim Spulen von vorn. Erkennen: im `stbl` des
+Videotracks fehlt `ctts`. **Seit v5.14.3 behoben** (`dv_remux/zeitstempel.py`):
+Schritt 1 schreibt im selben Lesedurchgang per `-f framecrc` die PTS jedes
+Video-Pakets mit (Decodier-Reihenfolge), Schritt 3b
+(`uebernehme_video_zeitstempel()`) schreibt daraus stts, ctts, Edit-List und
+Dauern der Videospur im moov neu – solange moov noch am Dateiende liegt, also
+vor Schritt 4/5. dovi_tool ändert Bildanzahl und -reihenfolge nicht; passt die
+Bildzahl trotzdem nicht exakt, bricht der Schritt ab. Ausnahme: liegt im letzten MKV-Paket die RPU **hinter** dem EOS-NAL (Typ 36), macht ffmpegs Annex-B-Parser daraus ein eigenes Sample ohne Bild (Mission: Impossible 1996: 158 553 statt 158 552). Deshalb entfernt `entferne_eos_am_stromende()` nach Schritt 2 EOS/EOB-NALs hinter dem letzten Bild, wenn danach noch etwas folgt. Im fertigen Film lässt sich so ein Restsample nicht mehr anhängen, weil es hinter Ton-Chunks liegt; `verschmelze_restsamples()` ist nur noch das Netz für den Fall, dass es direkt hinter dem Bild liegt. Vor dem Schreiben wird
+das neue moov wieder gelesen und jede Bildzeit mit der Quelle verglichen.
+Geprüft und verworfen: `-fflags +genpts` (bleibt pts = dts);
+`-r 24000/1001` + `-bsf:v dts2pts` (an 20 s korrekt, über den ganzen Film ab
+dem ersten 5-Bild-GOP verrutscht – fast jedes Bild falsch); `dovi_rpu`-BSF
+(verweigert Profil 7 schon beim Initialisieren); `-f mkvtimestamp_v2` (gibt
+die Zeiten sortiert aus, die Decodier-Reihenfolge fehlt). Betroffen war im
+Bestand (Scan 16.12.2026) nur Mission: Impossible 1996 – inzwischen neu gebaut. Achtung beim Scannen: eine fehlende ctts ist nur bei Video **mit** B-Frames ein Fehler; re-encodete Dateien aus „Filme verkleinern" (hevc_amf, `has_b_frames=0`) brauchen keine.
+
+**Zweiter Fehler derselben Herkunft: der Ton lag als Block am Dateiende**
+(gefunden 16.12.2026, nachdem der LG an der ersten v5.14.3-Datei keinen Ton
+mehr spielte und Spulen weiter nicht ging). Weil der Rohstrom keine
+Zeitstempel hat, konnte ffmpeg in Schritt 3 Bild und Ton nicht verzahnen:
+ab 0,26 s lag der gesamte Ton hinter 46,7 GB Bild – schon in der Datei vor
+v5.14.3. Seit dem Umbau muxt Schritt 3 nur das Bild in eine Zwischen-MP4,
+3b schreibt dort die Zeitstempel, 3c mischt Bild-MP4 + Ton aus der MKV zur
+Ziel-MP4. Prüfen: Chunk-Offsets (`co64`) von Bild und Ton vergleichen – bei
+sauber verzahnten Dateien liegen Ton- und Bild-Chunks derselben Filmzeit
+weniger als eine Sekunde auseinander. Am LG G4 verifiziert (16.12.2026): Mission: Impossible 1996 spielt mit Ton, Spulen geht.
 
 Ab FFmpeg 9.0 gibt es für den EL-Auswurf alternativ den Bitstream-Filter
 `dovi_split=mode=bl_rpu`. Der ersetzt aber nur Schritt 1+2a, nicht die
