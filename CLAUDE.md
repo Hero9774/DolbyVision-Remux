@@ -342,7 +342,7 @@ v5.14.3. Seit dem Umbau muxt Schritt 3 nur das Bild in eine Zwischen-MP4,
 3b schreibt dort die Zeitstempel, 3c mischt Bild-MP4 + Ton aus der MKV zur
 Ziel-MP4. Prüfen: Chunk-Offsets (`co64`) von Bild und Ton vergleichen – bei
 sauber verzahnten Dateien liegen Ton- und Bild-Chunks derselben Filmzeit
-weniger als eine Sekunde auseinander.
+weniger als eine Sekunde auseinander. Am LG G4 verifiziert (16.12.2026): Mission: Impossible 1996 spielt mit Ton, Spulen geht.
 
 Ab FFmpeg 9.0 gibt es für den EL-Auswurf alternativ den Bitstream-Filter
 `dovi_split=mode=bl_rpu`. Der ersetzt aber nur Schritt 1+2a, nicht die
