@@ -12,7 +12,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, scrolledtext, messagebox
 from pathlib import Path
 
-from dv_remux.konstanten import (VERSION, DOVI_TOOL, SPRACHE_DEFAULT,
+from dv_remux.konstanten import (VERSION, LOG_MAX_ZEILEN, DOVI_TOOL, SPRACHE_DEFAULT,
                                  SPRACHEN, VERKLEINERER_GUI)
 from dv_remux.config import config_laden, config_speichern
 from dv_remux.sprache import t, setze_sprache
@@ -903,6 +903,12 @@ class App(tk.Tk):
     def _log(self, typ: str, text: str):
         self.log_widget.configure(state="normal")
         self.log_widget.insert("end", text + "\n", typ)
+        # Begrenzen: jede ffmpeg-Fortschrittszeile landet hier, bei einem
+        # langen Lauf wächst das Text-Widget sonst unbegrenzt und die GUI
+        # wird immer träger. Die vollständige Log-Datei schreibt der Worker.
+        zeilen = int(self.log_widget.index("end-1c").split(".")[0])
+        if zeilen > LOG_MAX_ZEILEN:
+            self.log_widget.delete("1.0", f"{zeilen - LOG_MAX_ZEILEN + 1}.0")
         self.log_widget.configure(state="disabled")
         if self.var_autoscroll.get():
             self.log_widget.see("end")
