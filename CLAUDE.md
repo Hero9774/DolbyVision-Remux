@@ -330,10 +330,8 @@ Geprüft und verworfen: `-fflags +genpts` (bleibt pts = dts);
 `-r 24000/1001` + `-bsf:v dts2pts` (an 20 s korrekt, über den ganzen Film ab
 dem ersten 5-Bild-GOP verrutscht – fast jedes Bild falsch); `dovi_rpu`-BSF
 (verweigert Profil 7 schon beim Initialisieren); `-f mkvtimestamp_v2` (gibt
-die Zeiten sortiert aus, die Decodier-Reihenfolge fehlt). Betroffene
-Bestands-MP4s (Scan 16.12.2026): Mission: Impossible 1996, Phantom Protokoll,
-Rogue Nation, Fallout; Harry Potter Halbblutprinz, Heiligtümer 1+2 – aus der
-Original-MKV neu bauen.
+die Zeiten sortiert aus, die Decodier-Reihenfolge fehlt). Betroffen war im
+Bestand (Scan 16.12.2026) nur Mission: Impossible 1996 – inzwischen neu gebaut. Achtung beim Scannen: eine fehlende ctts ist nur bei Video **mit** B-Frames ein Fehler; re-encodete Dateien aus „Filme verkleinern" (hevc_amf, `has_b_frames=0`) brauchen keine.
 
 Ab FFmpeg 9.0 gibt es für den EL-Auswurf alternativ den Bitstream-Filter
 `dovi_split=mode=bl_rpu`. Der ersetzt aber nur Schritt 1+2a, nicht die
